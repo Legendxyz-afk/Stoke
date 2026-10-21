@@ -147,12 +147,12 @@ push.
 ⇒ **Schedule it in 1.5, ahead of `SMMLA` work.** A cache hit beats a faster
 kernel.
 
-▶ **2026-10-21: the desktop app's case** (Lorren's first-token waits of
-13–73 s, and why a cache alone misses them: the app's history window
-slides, and a model switch restarts the engine). The plan builds the cache
-with a fixed-start window, a read on the first keystroke, KV saved to disk
-per chat × model, the Q8_0 prefill path and prefill progress:
-`superpowers/design-notes/2026-10-21-post-m7-chat-latency.md`.
+▶ **The prefix cache is designed and approved** (Kabir 2026-10-13): four
+phases after tag `m7`, `superpowers/specs/2026-10-13-engine-prefix-cache-design.md`,
+with phase 1's plan in `superpowers/plans/2026-10-13-engine-prefix-cache-phase1.md`.
+**The Lorren demo's addendum** (2026-10-21: a model switch empties the RAM
+cache, a read on the first keystroke, the Q8_0 prefill path, prefill progress,
+multi-model) is `superpowers/design-notes/2026-10-21-post-m7-chat-latency.md`.
 
 ### 3.3 Grammar / JSON-constrained sampling — **DO IT, but late and small**
 
