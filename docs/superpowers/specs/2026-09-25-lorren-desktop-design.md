@@ -20,6 +20,16 @@ is.*
 > (2026-10-19), so nothing here waits for one. §3.7 has the detail; §6, §11
 > and §12 follow it.
 
+> **Parallel chats (decided 2026-10-21):** "By default let the user run as many
+> chats as they want, provided there is enough RAM and compute. There should be
+> no hard cap; a soft cap at 16, which can be changed in Settings." This
+> replaces milestone 1's fixed two (`--seqs 2`, `ENGINE_SEQS`). The app chooses
+> the count when it starts the engine, from free memory (each extra Qwen3-4B
+> chat at a 4,096-token context and the q8 cache costs about 0.32 GB) and from
+> the CPU, up to the soft cap. It belongs to the next milestone's plan. The
+> launch site's speed claims depend on it
+> (`company/docs/superpowers/specs/2026-10-21-lorren-launch-site-design.md`).
+
 ## 1. What it is
 
 A Windows desktop app, **Lorren**, for using your own local models: Nexus
