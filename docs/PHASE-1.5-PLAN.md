@@ -147,6 +147,13 @@ push.
 ⇒ **Schedule it in 1.5, ahead of `SMMLA` work.** A cache hit beats a faster
 kernel.
 
+▶ **2026-10-21: the desktop app's case** (Lorren's first-token waits of
+13–73 s, and why a cache alone misses them: the app's history window
+slides, and a model switch restarts the engine). The plan builds the cache
+with a fixed-start window, a read on the first keystroke, KV saved to disk
+per chat × model, the Q8_0 prefill path and prefill progress:
+`superpowers/design-notes/2026-10-21-post-m7-chat-latency.md`.
+
 ### 3.3 Grammar / JSON-constrained sampling — **DO IT, but late and small**
 
 Sampler-layer, so it is contained and cannot destabilise the scheduler. The
