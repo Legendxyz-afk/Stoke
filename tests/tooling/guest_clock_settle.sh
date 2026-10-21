@@ -15,7 +15,15 @@
 # at its next boot -- then waits until the kernel holds tick 10000 and
 # |freq| <= 100 ppm in three readings 15 s apart. Root.
 #
+# Before that it stops the two apt timers for this boot and waits out an apt
+# run already under way (section 14, 2026-10-21): unattended-upgrades once
+# upgraded systemd-timesyncd at the distro's boot, and the package's postinst
+# started it again four minutes after this script had stopped it.
+#
 #   sh tests/tooling/guest_clock_settle.sh [max_seconds]      (default 300)
+#
+# (STOKE_SETTLE_APT_UNITS replaces the apt services waited on: for the
+# red/green test only.)
 #
 # Each reading is printed ("  +N s: tick T, freq F ppm"); the verdict is the
 # one "guest clock:" line, last: SETTLED, exit 0; REFUSED, exit 2 -- including
@@ -49,14 +57,53 @@ if libc.adjtimex(ctypes.byref(t)) >= 0:
     print(t.tick, int(round(t.freq / 65536)))
 PY
 
+# Section 14: apt first. apt-daily-upgrade.timer is Persistent, so a missed run
+# fires minutes after the distro boots, and a package upgrade can start
+# timesyncd again; so stop both timers for this boot (not disabled: they return
+# at the next boot) and wait out a run already under way BEFORE timesyncd is
+# stopped.
+APT_UNITS=${STOKE_SETTLE_APT_UNITS:-"apt-daily.service apt-daily-upgrade.service"}
+apt_busy() {
+    for s in $APT_UNITS; do
+        # A oneshot service reads "activating" while it runs, which
+        # `systemctl is-active` does not count as running: ask for the state.
+        case "$(systemctl show -p ActiveState --value "$s" 2>/dev/null)" in
+            activating|active|reloading|deactivating) return 0 ;;
+        esac
+    done
+    return 1
+}
+systemctl stop apt-daily.timer apt-daily-upgrade.timer 2>/dev/null
+for tm in apt-daily.timer apt-daily-upgrade.timer; do
+    if systemctl is-active --quiet "$tm" 2>/dev/null; then
+        echo "guest clock: REFUSED -- $tm is still active after a stop"
+        rm -f "$PY"; exit 2
+    fi
+done
+apt_waited=0
+while apt_busy; do
+    if [ "$apt_waited" -ge "$MAX" ]; then
+        echo "guest clock: REFUSED -- an apt run ($APT_UNITS) was still going after $MAX s"
+        rm -f "$PY"; exit 2
+    fi
+    echo "  apt run in progress; waiting (+$apt_waited s)"
+    sleep 15
+    apt_waited=$((apt_waited + 15))
+done
+if [ "$apt_waited" -gt 0 ]; then
+    apt_how="apt timers stopped, waited $apt_waited s for an apt run"
+else
+    apt_how="apt timers stopped"
+fi
+
 if systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
     if ! systemctl stop systemd-timesyncd; then
         echo "guest clock: REFUSED -- systemd-timesyncd is running and could not be stopped"
         rm -f "$PY"; exit 2
     fi
-    how="stopped systemd-timesyncd"
+    how="$apt_how; stopped systemd-timesyncd"
 else
-    how="systemd-timesyncd was not running"
+    how="$apt_how; systemd-timesyncd was not running"
 fi
 
 good=0; waited=0
