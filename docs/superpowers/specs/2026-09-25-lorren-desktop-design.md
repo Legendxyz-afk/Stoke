@@ -13,6 +13,13 @@ is.*
 > castagents. The engine is still called `stoke` in this repo until the rename
 > after `m7`; the app ships it as `lorren-engine.exe`.
 
+> **Hosting (decided 2026-10-21):** updates and the catalog are served by a
+> Cloudflare Pages project of their own, at its free `*.pages.dev` address
+> until a domain is bought; models download from Hugging Face, and a download
+> must feel like any other download. Neither castagents domain is owned
+> (2026-10-19), so nothing here waits for one. §3.7 has the detail; §6, §11
+> and §12 follow it.
+
 ## 1. What it is
 
 A Windows desktop app, **Lorren**, for using your own local models: Nexus
@@ -46,7 +53,7 @@ and updates itself from releases you publish and sign.
 | UI | **the Control Room design** (`design/ControlRoom.dc.html`, chosen 2026-08-18) **plus a Chat tab** in its visual language, approved from the demo on 09-25 |
 | theme | dark only in v1: the finalized design has one palette. This replaces part 2's "light / dark / system" |
 | engine | today's `stoke serve`, unmodified, in a child process |
-| updates | "through me": two ed25519-signed (minisign) channels you publish, app releases and a model catalog, hosted on Cloudflare R2 behind `updates.castagents.com` |
+| updates | "through me": two ed25519-signed (minisign) channels you publish, app releases and a model catalog. Hosted on a Cloudflare Pages project of their own at its `*.pages.dev` address; the models themselves come from Hugging Face (2026-10-21; this replaced R2 behind `updates.castagents.com`, a domain that is not owned) |
 | models | local only. Claude and GPT arrive with the universal server (`2026-09-23-stoke-universal-server-design.md`) |
 | default model | Qwen3-4B-Instruct-2507, a general assistant. Nexus stays in the library with its trader prompt but is not the default (09-25) |
 | history budget | each turn sends the last ~1,500 tokens of the chat, adjustable in Settings, until the engine keeps its cache between turns (09-25, §3.2) |
@@ -265,9 +272,9 @@ Depends on the file system and the store.
 
 **App updates** use `tauri-plugin-updater`.
 - **Your side:** the release script (`npm run release`) builds the installer,
-  signs it with your minisign (ed25519) key, and uploads the installer, its
-  `.sig` and `latest.json` to R2 under
-  `updates.castagents.com/app/<channel>/`.
+  signs it with your minisign (ed25519) key, puts the installer, its `.sig`
+  and `latest.json` under `app/<channel>/` in the update feed's local folder,
+  and deploys that folder to the feed's Pages project (below).
 - **App side:**
   - checks at startup and every 6 hours;
   - the setting is auto, notify or off (default auto), on a stable or beta
@@ -280,20 +287,65 @@ Depends on the file system and the store.
   keeps running.
 
 **The model catalog** is `catalog.json` plus `catalog.json.minisig` under
-`updates.castagents.com/catalog/`.
+`catalog/` in the same feed.
 - **A separate offline key signs it,** so a leaked catalog key cannot ship
   code.
 - **Each entry has:** id, name, version, description, architecture,
-  quantization, size, sha256, a URL on R2, an optional system prompt and
-  parameters, and the minimum app version.
-- **In the app:** a Discover panel in the Models tab lists the entries.
-  Downloads resume (HTTP Range) and are checked against their sha256 before
-  they join the library. A newer version of an installed model shows "update
-  available".
+  quantization, size, sha256, the licence's name and link, a download URL, an
+  optional system prompt and parameters, and the minimum app version.
+- **The download URL is a Hugging Face file pinned to a commit**
+  (`https://huggingface.co/<repo>/resolve/<commit>/<file>`), so the file
+  cannot change under its sha256. Only repositories that need no account or
+  token are listed (a gated repository, such as Meta's own Llama, is not;
+  an ungated GGUF repository of the same model is).
+- **In the app:** a Discover panel in the Models tab lists the entries. A
+  newer version of an installed model shows "update available".
 
-**Hosting:** an R2 bucket with `updates.castagents.com` as its custom domain.
-castagents.com's DNS is already on Cloudflare, and R2 charges nothing for
-downloads.
+**Downloads must feel like any download** (Kabir, 2026-10-21). The user never
+sees Hugging Face:
+- no account, no token, no browser and no Hugging Face page: the app fetches
+  the file itself and follows Hugging Face's redirects to its CDN;
+- before it starts: the model's name (the catalog's, not the repository
+  path), its size, its licence, and a check that the disk has room for it
+  plus a margin;
+- while it runs: a progress bar, the speed and the time left, and pause and
+  resume;
+- it survives a dropped connection, sleep and an app restart: it resumes from
+  the partial file (HTTP Range) and retries with backoff, and only a failure
+  that retries cannot fix is shown;
+- the sha256 is computed as the bytes arrive, so checking it costs nothing at
+  the end; a mismatch deletes the file and says so (§5);
+- a finished model joins the library at once, with no restart and no rescan;
+- if one connection does not fill the line, the file is fetched as a few
+  ranges in parallel. Measure that first: the CDN may already fill a home
+  connection with one.
+
+**Hosting** (decided 2026-10-21, replacing an R2 bucket behind
+`updates.castagents.com`, a domain that is not owned):
+- **The feed is a Cloudflare Pages project of its own,** deployed from your
+  PC by direct upload (`wrangler pages deploy`), so there is no repository to
+  find and no listing; the files are public only to whoever has the address,
+  as any update feed's must be. Free. The limits that matter are 25 MiB per
+  file and 20,000 files per site; the installer is 6.2 MB.
+- **A deploy replaces the whole site,** so the release script always deploys
+  the complete feed (both channels and the catalog) from the one local
+  folder that is its master copy, and the website is a separate Pages
+  project: deploying the website can never drop the feed.
+- **The address is built into every install** (`<project>.pages.dev`, named
+  when the project is made). When a domain is bought it is attached to the
+  same project, and the `pages.dev` address keeps answering for every
+  install that knows only that one. So the project is never deleted, and the
+  Cloudflare account has two-factor sign-in: it is what protects anyone who
+  downloads the installer by hand.
+- **Models are not hosted by us:** Pages caps a file at 25 MiB and GitHub a
+  release file at 2 GiB, while the models are 2.5–4.3 GB. Hugging Face serves
+  them for free, and the signed catalog's sha256 guards every file.
+- **Weighed and not chosen:** GitHub Releases (needs a public repository,
+  since a private one's files need a token that cannot ship in the app);
+  Cloudflare R2 (needs a card on file, and its free `r2.dev` address is
+  rate-limited and not meant for production, so it wants a domain); GitHub
+  Pages (a public repository on the free plan); Vercel (its free plan is
+  non-commercial only).
 
 **Keys:** two minisign key pairs, one for the app and one for the catalog.
 You generate them, keep them offline (USB plus a password), and give me the
@@ -441,9 +493,11 @@ engine versions.
 
 ## 6. Security and privacy
 
-- **Nothing leaves the machine except updates.** There is no telemetry and no
-  account. The only outside traffic is update checks and downloads from
-  `updates.castagents.com`, and update checks can be turned off.
+- **Nothing leaves the machine except updates and the downloads you start.**
+  There is no telemetry and no account. The only outside traffic is update
+  checks and update downloads from the update feed (Cloudflare Pages), and the
+  model downloads you start (Hugging Face). Update checks can be turned off,
+  and nothing reaches Hugging Face unless you start a download.
 - **Loopback only:** the engine and the local API bind to `127.0.0.1`.
 - **The UI:** no remote content, a strict CSP, and IPC limited by
   capabilities. Model output is rendered as Markdown without raw HTML. Links
@@ -583,9 +637,9 @@ gets its own plan, written after you have used the one before it.
 3. **The complete console:** Swarm (the app's view), Requests, Logs, Settings,
    the tray, notifications and launch at login.
 4. **Distribution:**
-   - the R2 bucket and `updates.castagents.com`;
+   - the update feed's Cloudflare Pages project and its deploy;
    - the release and catalog scripts;
-   - Discover and downloads;
+   - Discover and downloads that feel like any download (§3.7);
    - the real signing keys;
    - the packaging tests.
 5. **After `m7`**, as engine work with its own specs: the telemetry endpoints
@@ -597,14 +651,17 @@ gets its own plan, written after you have used the one before it.
 - An OK to install Rust (rustup, about 1 GB).
 - An OK to run the engine for the demo and the opt-in smoke test. These are
   model servers, and the standing rule is to ask first.
-- Cloudflare: create the R2 bucket and attach the update host
-  (`updates.castagents.com` once that domain is bought; see below).
+- Cloudflare: a free account with two-factor sign-in, and a name for the
+  update feed's Pages project (it becomes the `*.pages.dev` address built
+  into every install, so pick one to keep). The website gets a project of its
+  own; Kabir adds the website's folder (2026-10-21).
 - Generate the two minisign key pairs, store them offline, and hand over the
   public keys.
 - Buy castagents.com (and castagent.com). Corrected 2026-10-19: neither is
   owned yet. Another registrant holds both, and Kabir will not buy them before
-  the product earns money. The updater needs a domain Kabir controls before
-  any public release.
+  the product earns money. Since 2026-10-21 the updater no longer needs one
+  for a public release: the feed runs on its `pages.dev` address, and a
+  domain bought later is attached to the same project.
 - Later: a code-signing certificate, which removes the SmartScreen warning. v1
   ships without one.
 
