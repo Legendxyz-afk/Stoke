@@ -1,0 +1,55 @@
+03:51:12  === M7 soak pre-flight (stamp 2026-10-22-0351-m7-soak, mode soak) ===
+03:51:12  guest clock: systemd-timesyncd inactive, stretching by 0.9994
+03:51:12  binaries: build/linux-asan/stoke 337bbc1b501e111f  build/linux-asan/serve_fuzz ab4299ca0dbd2303  (git ?)
+03:51:12  memory available: 7439 MB
+03:51:13  RSS rule self-test: test_soak_rss_rule: 27/27 OK
+03:51:14  VM: MemTotal 7940 MB, swap 4096 MB, hv_balloon: Max. dynamic memory size: 8192 MB; .wslconfig: /mnt/c/Users/Kabir/.wslconfig; uid 0
+  .wslconfig: # Written 2026-09-18 for the stoke M7 24 h soak (tests/tooling/run_m7_soak.sh):
+  .wslconfig: # an EXPLICIT cap and swap instead of the 50%-of-host default, so host memory
+  .wslconfig: # pressure reaches the guest as swap first and an OOM kill second. 8 GB is the
+  .wslconfig: # same number the default gave this 15.6 GB box; the swap is the change.
+  .wslconfig: # Takes effect at the next VM start (wsl --shutdown, or the idle timer).
+  .wslconfig: [wsl2]
+  .wslconfig: memory=8GB
+  .wslconfig: swap=4GB
+  .wslconfig: # 2026-10-13 (M7 gate [3], design note 2026-10-12-m7-soak-4x6h-rule.md section 9):
+  .wslconfig: # the guest picked raw `tsc` (detected at 2611.197 MHz) and its monotonic clock ran
+  .wslconfig: # ~9% fast against the host. The Hyper-V reference-TSC clocksource takes its scale
+  .wslconfig: # from the hypervisor instead. Verify with tests/tooling/guest_clock_check.sh.
+  .wslconfig: kernelCommandLine = clocksource=hyperv_clocksource_tsc_page
+03:51:14  arena: 4 seqs x 64 blocks = 256 blocks x 4718592 B (n_layer=36 n_head_kv=8 head_dim=128 f32 K+V) = 1152 MiB; model file 2381 MiB (mmap'd, file-backed)
+03:51:14  clock: rate 0.9994 guest s per real s -- each chunk 3600 real s = 3598 guest s; server budget 22080 real s (traffic + 120 + 6 x 60) = 22067 guest s
+03:51:14  dmesg witness pid 2726 -> 2026-10-22-0351-m7-soak.dmesg (oom_score_adj -1000)
+03:51:14  starting server: 22067s budget, port 18171, build build/linux-asan, --ctx 1024 --seqs 4 --threads 4, ASan quarantine 16 MiB
+03:51:15  server up (pid 2736, oom_score_adj -1000)
+03:51:15  RSS at t=0: 54 MB (anon 37, file 16, data 14681358); arena located at 7f4adb81c000-7f4b23820000 (1179664 KiB against 2 x 589824), resident 0 MiB, swapped 0 MiB -- before any request
+03:51:15  driver: 6 chunk(s) of 3600s (3598 guest s each)
+03:51:15  corpus: 51 files
+04:51:41  chunk 1/6 rc=0 rss=3633MB (anon 1241 file 2392 data 14681420 arena 1128/1152) gens=730 exch=1587 canary=200/8.857921s
+04:51:41    serve_fuzz: 127.0.0.1:18171 for 3598s, 4 clients, 51 corpus files, seed 20261025, read 20000ms, max_tok<=3 serve_fuzz: 2354 actions, 1587 answered exchanges, 0 refused serve_fuzz: 550 requests asked for a sampler (187 of those for a repeat penalty) serve_fuzz: OK 
+05:56:44  chunk 2/6 rc=0 rss=3652MB (anon 1259 file 2392 data 14681421 arena 1149/1152) gens=1517 exch=1671 canary=200/8.468941s
+05:56:44    serve_fuzz: 127.0.0.1:18171 for 3598s, 4 clients, 51 corpus files, seed 20261026, read 20000ms, max_tok<=3 serve_fuzz: 2453 actions, 1671 answered exchanges, 0 refused serve_fuzz: 571 requests asked for a sampler (178 of those for a repeat penalty) serve_fuzz: OK 
+06:57:06  chunk 3/6 rc=0 rss=3653MB (anon 1261 file 2392 data 14681421 arena 1151/1152) gens=2315 exch=1708 canary=200/8.432442s
+06:57:06    serve_fuzz: 127.0.0.1:18171 for 3598s, 4 clients, 51 corpus files, seed 20261027, read 20000ms, max_tok<=3 serve_fuzz: 2495 actions, 1708 answered exchanges, 0 refused serve_fuzz: 588 requests asked for a sampler (198 of those for a repeat penalty) serve_fuzz: OK 
+07:57:28  chunk 4/6 rc=0 rss=3655MB (anon 1262 file 2392 data 14681422 arena 1152/1152) gens=3071 exch=1659 canary=200/8.462050s
+07:57:28    serve_fuzz: 127.0.0.1:18171 for 3598s, 4 clients, 51 corpus files, seed 20261028, read 20000ms, max_tok<=3 serve_fuzz: 2440 actions, 1659 answered exchanges, 0 refused serve_fuzz: 563 requests asked for a sampler (188 of those for a repeat penalty) serve_fuzz: OK 
+08:57:49  chunk 5/6 rc=0 rss=3656MB (anon 1263 file 2392 data 14681422 arena 1152/1152) gens=3834 exch=1632 canary=200/8.460061s
+08:57:49    serve_fuzz: 127.0.0.1:18171 for 3598s, 4 clients, 51 corpus files, seed 20261029, read 20000ms, max_tok<=3 serve_fuzz: 2379 actions, 1632 answered exchanges, 0 refused serve_fuzz: 555 requests asked for a sampler (184 of those for a repeat penalty) serve_fuzz: OK 
+09:58:13  chunk 6/6 rc=0 rss=3656MB (anon 1264 file 2392 data 14681422 arena 1152/1152) gens=4564 exch=1544 canary=200/8.458324s
+09:58:13    serve_fuzz: 127.0.0.1:18171 for 3598s, 4 clients, 51 corpus files, seed 20261030, read 20000ms, max_tok<=3 serve_fuzz: 2254 actions, 1544 answered exchanges, 0 refused serve_fuzz: 528 requests asked for a sampler (178 of those for a repeat penalty) serve_fuzz: OK 
+09:58:13  clock: over the driver's 22018 real s the guest ran 0.9870 guest s per real s (stretched by 0.9994; systemd-timesyncd now inactive)
+09:58:13  VOID -- the guest clock's rate over the run (0.9870) is more than 1% from the rate the
+09:58:13          chunks were stretched by (0.9994): the chunks were not the registered length
+09:58:13  waiting for the server to end ITSELF (never signalled -- this IS the leak check)
+10:03:49  server exited 0
+10:03:49  dmesg witness: no OOM or balloon lines over the run (0 kernel lines in all)
+10:03:49  host side, afterwards: Hyper-V-Worker-Admin event 18508 says how the VM ended --
+10:03:49    powershell: Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Hyper-V-Worker-Admin';Id=18508} -MaxEvents 3 | Format-List TimeCreated,Message
+10:03:49  RSS: 3633 MB -> 3656 MB over 6 chunk(s) (anon 1241 -> 1264, file 2392 -> 2392; arena bound 1152 MiB anon, file bound 2381 MiB)
+10:03:49  series (2026-10-22-0351-m7-soak.rss.csv): n=4328 sat=1142 anon0=37 data0=14681358 arena0=0 anon_min=37 anon_max=1264 anon_last=1264 data_last=14681422 arena_last=1152 gens_last=4564 anon_at_sat=1256 arena_at_sat=1147 gens_at_sat=1212 post_n=3187 anon_h1=1260 anon_h2=1263 data_h1=14681421 data_h2=14681422
+10:03:49    (saturation level = arena 1152 - one block = 1147 MiB resident in the arena's own mappings)
+10:03:49  RSS rule, REPORTED not graded (the run is VOID, above): FLAT (final 10800 s: VmData +0.1 MiB, non-arena anon +1.8 MiB, least squares over 2119 rows t=11556..22352 s, 0 malformed rows and 0 arena-0 rows dropped; threshold 2.25 MiB = one block (4.50 MiB) per 6 h of window)
+10:03:49  traffic mix per chunk is banked in 2026-10-22-0351-m7-soak.jsonl -- the roadmap
+10:03:49  requires the driver to report what its traffic ACTUALLY CONTAINED, and
+10:03:49  'it was busy' is not that.
+10:03:49  === M7 soak: VOID (the reading does not exist -- see the VOID line above; re-run with seed 20261024) ===
