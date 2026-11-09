@@ -13,19 +13,21 @@ const FEED = 'http://127.0.0.1:8765'
 const key = makeKey()
 const PUB = tauriForm(publicKeyText(key))
 
-// 0.1.0 then 0.1.1 on stable, each signed for real with the test key, in a master folder whose name has a space.
-function goodFeed() {
+/** Lays out `version` on `channel` of the feed, signed for real with the test key. */
+function addRelease({ root, site }, channel, version) {
+  const exe = join(root, `build-${version}.exe`)
+  writeFileSync(exe, `MZ fake ${version}`)
+  layoutRelease({
+    site, channel, version, notes: ['A note'], installer: exe,
+    signature: tauriForm(signatureText(readFileSync(exe), key)), feedUrl: FEED, now: new Date(2026, 10, 20, 12),
+  })
+}
+// 0.1.0 then 0.1.1 on stable (or the versions given), in a master folder whose name has a space.
+function goodFeed(versions = ['0.1.0', '0.1.1']) {
   const root = mkdtempSync(join(tmpdir(), 'lorren feed '))
-  const site = join(root, 'site')
-  for (const version of ['0.1.0', '0.1.1']) {
-    const exe = join(root, `build-${version}.exe`)
-    writeFileSync(exe, `MZ fake ${version}`)
-    layoutRelease({
-      site, channel: 'stable', version, notes: ['A note'], installer: exe,
-      signature: tauriForm(signatureText(readFileSync(exe), key)), feedUrl: FEED, now: new Date(2026, 10, 20, 12),
-    })
-  }
-  return { root, site, ch: join(site, 'app', 'stable') }
+  const f = { root, site: join(root, 'site'), ch: join(root, 'site', 'app', 'stable') }
+  for (const version of versions) addRelease(f, 'stable', version)
+  return f
 }
 const check = (feed) => checkFeed({ site: feed.site, feedUrl: FEED, appPublicKey: PUB })
 function editJson(path, edit) {
@@ -136,8 +138,8 @@ const model = (id, file, change = {}) => ({
   url: 'https://huggingface.co/x/y/resolve/c/f.gguf', licence: { name: 'MIT', url: 'https://example.com/LICENSE' },
   source: { repo: 'x/y', commit: 'c', path: 'f.gguf' }, system_prompt: null, min_app_version: '0.1.0', ...change,
 })
-function withCatalog(models = [model('a', 'a.gguf'), model('b', 'b.gguf')], { signWith = catalogKey, minisig = true } = {}) {
-  const f = goodFeed()
+function withCatalog(models = [model('a', 'a.gguf'), model('b', 'b.gguf')], { signWith = catalogKey, minisig = true, versions } = {}) {
+  const f = goodFeed(versions)
   mkdirSync(join(f.site, 'catalog'))
   const bytes = Buffer.from(`${JSON.stringify({ format: 1, generated: '2026-11-06T00:00:00.000Z', models }, null, 2)}
 `)
@@ -170,6 +172,23 @@ test('a feed whose catalog fails its signature, or has a bad entry, or has no .m
 
 test('with a catalog key configured, a feed without a catalog is not deployable', () => {
   assert.deepEqual(checkWith(goodFeed()), ['catalog: catalog/catalog.json is missing'])
+})
+
+test('an entry that no Lorren in the feed can download is not deployable: 0.1.0-beta.2 comes before 0.1.0', () => {
+  // The feed of 2026-11-07: two betas on stable, and a catalog whose entries both ask for 0.1.0, so Discover said NEWER APP.
+  const betas = { versions: ['0.1.0-beta.1', '0.1.0-beta.2'] }
+  const f = withCatalog(undefined, betas)
+  const nobody = (i, id) => `catalog: models[${i}] (${id}): min_app_version 0.1.0 is newer than every Lorren in the feed (the newest is 0.1.0-beta.2), so no one can download it`
+  assert.deepEqual(checkWith(f), [nobody(0, 'a'), nobody(1, 'b')])
+  // The catalog alone still checks: it is made before the release it waits for (npm run catalog, then npm run release).
+  assert.deepEqual(checkCatalog({ site: f.site, catalogPublicKey: CATALOG_PUB }), [])
+  // The newest Lorren in the feed is enough, and so is an older one.
+  const asks = (a, b) => [model('a', 'a.gguf', { min_app_version: a }), model('b', 'b.gguf', { min_app_version: b })]
+  assert.deepEqual(checkWith(withCatalog(asks('0.1.0-beta.2', '0.0.1'), betas)), [])
+  // So is one on the beta channel: the stable app then says it needs a newer Lorren, which is true.
+  const onBeta = withCatalog(undefined, betas)
+  addRelease(onBeta, 'beta', '0.1.0')
+  assert.deepEqual(checkWith(onBeta), [])
 })
 
 test('a catalog that does not parse, or is not format 1, is reported', () => {

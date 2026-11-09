@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from 'node:path'
 import { CHANNELS, INSTALLER, KEEP, STABLE_COPY } from './feed.mjs'
 import { verify } from './minisign.mjs'
-import { isVersion } from './semver.mjs'
+import { compareVersions, isVersion } from './semver.mjs'
 
 const VERSIONED = /^Lorren_(.+)_x64-setup\.exe$/
 const DEPLOYED = 'deployed.json'
@@ -161,6 +161,30 @@ export function checkCatalog({ site, catalogPublicKey }) {
 }
 
 /**
+ * The catalog's entries that no Lorren in the feed can download: each asks for a min_app_version newer than every channel's
+ * newest. The app orders versions as SemVer does, so 0.1.0-beta.2 comes before 0.1.0: on 2026-11-07 both entries asked for
+ * 0.1.0, the feed held only betas, and Discover said NEWER APP to everyone. A rule of the feed, not of the catalog alone: the
+ * catalog is made before the release it waits for (npm run catalog, then npm run release).
+ */
+function undownloadable(site) {
+  let newest = null
+  for (const channel of CHANNELS) {
+    const version = readJson(join(site, 'app', channel, 'latest.json'))?.value?.version
+    if (isVersion(version) && (newest === null || compareVersions(version, newest) > 0)) newest = version
+  }
+  const models = readJson(join(site, 'catalog', 'catalog.json'))?.value?.models
+  if (newest === null || !Array.isArray(models)) return []
+  const out = []
+  models.forEach((entry, i) => {
+    const min = entry?.min_app_version
+    if (!isVersion(min) || compareVersions(min, newest) <= 0) return
+    const label = typeof entry.id === 'string' ? `models[${i}] (${entry.id})` : `models[${i}]`
+    out.push(`catalog: ${label}: min_app_version ${min} is newer than every Lorren in the feed (the newest is ${newest}), so no one can download it`)
+  })
+  return out
+}
+
+/**
  * The feed's problems, as sentences; [] when it may be deployed. `appPublicKey` is the public key's text (either form);
  * `catalogPublicKey` (optional, the same) makes the catalog part of the feed: required, signed by that key, its entries checked.
  */
@@ -170,7 +194,7 @@ export function checkFeed({ site, feedUrl, appPublicKey, catalogPublicKey }) {
     if (existsSync(join(site, 'app', channel))) checkChannel(site, channel, feedUrl, appPublicKey, problems)
   }
   for (const file of ['_headers', 'index.html', '404.html']) if (!existsSync(join(site, file))) problems.push(`${file} is missing`)
-  if (catalogPublicKey) problems.push(...checkCatalog({ site, catalogPublicKey }))
+  if (catalogPublicKey) problems.push(...checkCatalog({ site, catalogPublicKey }), ...undownloadable(site))
   else if (existsSync(join(site, 'catalog')) && !readJson(join(site, 'catalog', 'catalog.json'))) {
     problems.push('catalog/catalog.json does not parse')
   }
