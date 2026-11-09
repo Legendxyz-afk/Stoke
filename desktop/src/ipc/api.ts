@@ -31,6 +31,12 @@ export const api = {
   regenerate: (chatId: string, onEvent: (e: StreamEvent) => void) =>
     invoke<void>("regenerate", { chatId, onEvent: channel(onEvent) }),
   stop: (chatId: string) => invoke<void>("stop", { chatId }),
+  /** Names a chat: the host makes the name one line of at most 100 characters, refuses an empty one, and returns the chat. */
+  renameChat: (chatId: string, name: string) => invoke<Chat>("rename_chat", { chatId, name }),
+  /** Deletes a chat and every message in it; rejects while a reply is being written in it. */
+  deleteChat: (chatId: string) => invoke<void>("delete_chat", { chatId }),
+  /** The ids of the chats whose name or any message contains `query` (ASCII case ignored), in the list's order. */
+  searchChats: (query: string) => invoke<string[]>("search_chats", { query }),
   setChatModel: (chatId: string, modelId: string) => invoke<void>("set_chat_model", { chatId, modelId }),
   /** The user has started a draft in a chat on `modelId` (or in the box that makes one), and the host decides what that means: it
    *  loads the model if the engine is idle and does not have it, without waiting for the load, and does nothing if the engine has

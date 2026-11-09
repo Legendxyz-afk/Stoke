@@ -83,6 +83,10 @@ pub enum ChatError {
     TooLong(u32, u32),
     #[error("there is no reply to regenerate")]
     NothingToRegenerate,
+    #[error("a reply is being written in this chat: stop it, then delete the chat")]
+    DeleteWhileWriting,
+    #[error("no such chat")]
+    NoSuchChat,
     #[error(transparent)]
     Store(#[from] rusqlite::Error),
 }
@@ -182,6 +186,19 @@ impl ChatService {
         if let Some(t) = self.active.lock().unwrap().get(chat_id) {
             t.cancel();
         }
+    }
+
+    /// Deletes a chat and every message in it. Refused while a reply is being written in it: the reply would go on writing
+    /// into a chat that is gone. The `active` lock is held across the delete, so a send cannot begin between the check and
+    /// the delete; it is taken before the store's, the order a send takes them in (`begin`, then the store).
+    pub fn delete_chat(&self, chat_id: &str) -> Result<(), ChatError> {
+        let active = self.active.lock().unwrap();
+        if active.contains_key(chat_id) {
+            return Err(ChatError::DeleteWhileWriting);
+        }
+        let gone = self.store.lock().unwrap().delete_chat(chat_id)?;
+        drop(active);
+        if gone { Ok(()) } else { Err(ChatError::NoSuchChat) }
     }
 
     /// Starts the engine on `model`, or switches it (spec §3.1, §5). `ensure_model` is not cancel-safe, so it runs in a

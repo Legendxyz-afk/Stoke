@@ -1,5 +1,7 @@
-.chat-item { display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left; background: none; border: 0;
-             border-bottom: 1px solid var(--l20); padding: 12px 20px; color: var(--d80); cursor: pointer; font-size: 12.5px; }
+/* border-box: a chat in the list is a <div> (ChatList.tsx), which is content-box where a <button> (the Settings tab's) is
+   border-box, and width 100% plus the padding would run past the column (the layout step's check (e)). */
+.chat-item { display: flex; flex-direction: column; gap: 4px; width: 100%; box-sizing: border-box; text-align: left; background: none;
+             border: 0; border-bottom: 1px solid var(--l20); padding: 12px 20px; color: var(--d80); cursor: pointer; font-size: 12.5px; }
 .chat-item.selected { background: var(--sel); color: var(--text); box-shadow: inset 2px 0 0 var(--accent); }
 .messages { flex: 1; padding: 18px 28px; display: flex; flex-direction: column; gap: 18px; }
 .msg { display: flex; flex-direction: column; gap: 6px; max-width: 860px; }
@@ -35,3 +37,16 @@
 .msg-head .copy { margin-left: auto; }
 .code-block { position: relative; }
 .code-block .copy { position: absolute; top: 6px; right: 8px; padding: 2px 4px; background: var(--code); }
+/* The chats column (ChatList.tsx). A chat's .chat-item is a block holding its button (the Settings tab's is the button
+   itself), so the button is plain and fills it. The open chat shows RENAME and DELETE under its name. */
+.chat-pick { display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left; background: none; border: 0;
+             padding: 0; color: inherit; font: inherit; cursor: pointer; }
+.chat-actions { display: flex; gap: 14px; align-items: center; padding-top: 6px; cursor: default; }
+.chat-actions .link:disabled { opacity: 0.4; cursor: default; }
+.link.danger { color: var(--flame); }
+.link.danger:hover { color: var(--flame); text-decoration: underline; }
+.chat-name { width: 100%; box-sizing: border-box; background: var(--field); color: var(--text); border: 1px solid var(--accent);
+             padding: 4px 6px; font: inherit; }
+.chat-search { padding: 8px 20px; border-bottom: 1px solid var(--l20); }
+.chat-search input { width: 100%; box-sizing: border-box; background: var(--field); color: var(--text); border: 1px solid var(--l30);
+                     padding: 6px 8px; font-family: var(--mono); font-size: 11px; }

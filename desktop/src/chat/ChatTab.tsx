@@ -23,6 +23,9 @@ export const FLUSH_MS = 100;
 /** The reader counts as being at the end of the transcript within this many pixels of it (R56). */
 const AT_BOTTOM_PX = 24;
 
+/** The chat search asks the host once typing has paused this long. */
+const SEARCH_MS = 150;
+
 /** The index of the message after which the history cut falls: the `dropped`-th message that counts as a
  *  turn. The host builds the history it sends from the same list (chat.rs `turns()`): an error reply and an
  *  empty message are not turns, so they are not counted here either. -1 when nothing was dropped. */
@@ -53,6 +56,9 @@ export function ChatTab({ overview, active: shown = true, onDiscover = () => {} 
   active?: boolean;
 }) {
   const [chats, setChats] = useState<Chat[]>([]);
+  /** The chat list's search box, and the ids of the chats the host found for it (null: no search, every chat shows). */
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<string[] | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   /** The model list has been read once, so an empty one means an empty library and not one still on its way. */
   const [modelsLoaded, setModelsLoaded] = useState(false);
@@ -197,6 +203,31 @@ export function ChatTab({ overview, active: shown = true, onDiscover = () => {} 
     }
   }, [activeId, reload, clearNotice]);
 
+  // The search box asks the host once typing has paused (SEARCH_MS), and again whenever the list changes (a new chat, a reply
+  // that now matches). Until an answer comes the list keeps the last one, so it does not flash back to every chat at each key.
+  useEffect(() => {
+    const q = query.trim();
+    if (q === "") {
+      setHits(null);
+      return;
+    }
+    let stale = false;
+    const timer = window.setTimeout(() => {
+      api.searchChats(q).then(
+        (ids) => {
+          if (!stale) setHits(ids);
+        },
+        (e) => {
+          if (!stale) fail("searchChats", e);
+        },
+      );
+    }, SEARCH_MS);
+    return () => {
+      stale = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, chats, fail]);
+
   // R56: while a reply streams, the transcript follows the new text, but only if the reader is at its end. A reader
   // who scrolled up to read is not pulled down. Hidden (display: none) the transcript has no layout, so it is left
   // alone; when it is shown again it follows to the end, if that is where the reader was.
@@ -324,6 +355,28 @@ export function ChatTab({ overview, active: shown = true, onDiscover = () => {} 
       fail("newChat", e);
     }
   };
+  const renameChat = async (id: string, name: string) => {
+    try {
+      await api.renameChat(id, name);
+      await refreshChats();
+      if (active.current === id) await reload(id);
+    } catch (e) {
+      fail("renameChat", e, id);
+    }
+  };
+  /** Deletes a chat. When it was the open one, the chat below it in the list opens (or the one above, for the last), or none. */
+  const deleteChat = async (id: string) => {
+    const at = chats.findIndex((c) => c.id === id);
+    const next = at >= 0 ? (chats[at + 1] ?? chats[at - 1] ?? null) : null;
+    try {
+      await api.deleteChat(id);
+    } catch (e) {
+      fail("deleteChat", e, id);
+      return;
+    }
+    const cs = await refreshChats();
+    if (active.current === id) setActiveId(cs?.find((c) => c.id === next?.id)?.id ?? cs?.[0]?.id ?? null);
+  };
   const setModel = async (modelId: string) => {
     const id = activeId;
     if (!id) {
@@ -368,7 +421,19 @@ export function ChatTab({ overview, active: shown = true, onDiscover = () => {} 
 
   return (
     <>
-      <ChatList chats={chats} models={models} activeId={activeId} onSelect={setActiveId} onNew={newChat} />
+      <ChatList
+        chats={hits === null ? chats : chats.filter((c) => hits.includes(c.id))}
+        total={chats.length}
+        models={models}
+        activeId={activeId}
+        busy={busy}
+        query={query}
+        onQuery={setQuery}
+        onSelect={setActiveId}
+        onNew={newChat}
+        onRename={(id, name) => void renameChat(id, name)}
+        onDelete={(id) => void deleteChat(id)}
+      />
       <section className="col center">
         <div className="head">
           <span className="title ell">{chat?.title || "Chat"}</span>

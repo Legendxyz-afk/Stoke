@@ -516,6 +516,30 @@ function layoutDefects({ tab, width }) {
     }
   }
 
+  // (e) The chats column (2026-11-09): it never scrolls sideways, and each chat's name starts where the search box does. A chat
+  // there became a <div> holding its button, and a <div> is sized content-box where a <button> is border-box: width 100% plus
+  // its 40 px of padding ran past the column, which then scrolled sideways and drew the names at its edge.
+  if (tab === "Chat") {
+    const left = [...document.querySelectorAll("nav.col.left")].find(shown);
+    if (!left) controls.push("no chats column is showing");
+    else {
+      const chatItems = [...left.querySelectorAll(".chat-item")];
+      facts.chat_items = chatItems.length;
+      if (chatItems.length < 1) controls.push("the chats column has no chat to measure");
+      const search = left.querySelector(".chat-search input");
+      if (!search) controls.push("the chats column has no search box");
+      for (const box of left.querySelectorAll(".scroll")) {
+        if (box.scrollWidth > box.clientWidth) add("chats-sideways", `${name(box)} in the chats column scrolls sideways: scrollWidth ${box.scrollWidth} px > clientWidth ${box.clientWidth} px`);
+      }
+      for (const item of chatItems) {
+        const title = item.querySelector(".chat-pick .ell");
+        if (search && title && Math.abs(rect(title).left - rect(search).left) > 1) {
+          add("chats-indent", `the chat ${name(title)} starts at ${px(rect(title).left)}, not under the search box at ${px(rect(search).left)}`);
+        }
+      }
+    }
+  }
+
   // (d) Logs: a line that wraps continues under its message, not under the time column.
   if (tab === "Logs") {
     const lines = [...document.querySelectorAll(".logbox > div")];
@@ -700,6 +724,57 @@ const steps = [
     await page.getByText("2/2", { exact: true }).waitFor();
     await page.getByLabel("previous version").last().click();
     await page.getByText("1/2", { exact: true }).waitFor();
+  }],
+  // COPY in the real webview: the Clipboard API, or where WebView2 refuses it the selection copy, has to reach the system
+  // clipboard. Version 2/2 is a whole reply, so the clipboard has to hold REPLY exactly. (It replaces what the clipboard held.)
+  ["COPY puts a reply on the system clipboard, exactly", async () => {
+    await page.getByLabel("next version").last().click();
+    await page.getByText("2/2", { exact: true }).waitFor();
+    const copy = page.locator(".messages").getByRole("button", { name: "copy message" }).last();
+    await copy.click();
+    await until("COPIED", async () => (await copy.innerText()) === "COPIED", 5000).catch(async (e) => {
+      throw new Error(`${e.message}; the button says ${JSON.stringify(await copy.innerText().catch(() => ""))}`);
+    });
+    const clip = execFileSync("powershell", ["-NoProfile", "-Command", "Get-Clipboard -Raw"], { encoding: "utf8" }).replace(/\r?\n$/, "");
+    if (clip !== REPLY) throw new Error(`the clipboard holds ${JSON.stringify(clip)}, not the reply`);
+  }],
+  // The chats column: a chat is renamed, found by a search (by its name, then by what is in the replies), and deleted. The
+  // chat made here is the only one deleted, and the chat that was open before is open again at the end, for the steps after.
+  ["a chat is renamed, found by a search and deleted, and the chat that was open is open again", async () => {
+    const before = await page.locator(".chat-item").count();
+    const title = () => page.locator(".chat-item.selected .chat-pick .ell").first().innerText().then((t) => t.trim());
+    const was = await title();
+    await newChat();
+    const selected = page.locator(".chat-item.selected");
+    await selected.getByRole("button", { name: "RENAME" }).click();
+    const box = selected.getByRole("textbox", { name: "chat name" });
+    await box.fill("Throwaway chat");
+    await box.press("Enter");
+    await until("the new name", async () => (await title()) === "Throwaway chat", 10000);
+    const hostTitles = async () => (await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("chats"))).map((c) => c.title);
+    if (!(await hostTitles()).includes("Throwaway chat")) throw new Error(`the host has not kept the name: ${JSON.stringify(await hostTitles())}`);
+
+    const search = page.getByRole("searchbox", { name: "search chats" });
+    const shown = () => page.locator(".chat-item").allInnerTexts();
+    await search.fill("throwaway");
+    await until("the search to show the renamed chat alone", async () => {
+      const s = await shown();
+      return s.length === 1 && s[0].startsWith("Throwaway chat");
+    }, 10000);
+    await search.fill("intact"); // in the replies ("The trend is intact"), in no chat's name
+    await until("the search to find the chats by their replies", async () => {
+      const s = await shown();
+      return s.length >= 1 && s.every((t) => !t.startsWith("Throwaway chat"));
+    }, 10000);
+    await search.press("Escape");
+    await until("every chat back", async () => (await page.locator(".chat-item").count()) === before + 1, 10000);
+
+    await selected.getByRole("button", { name: "DELETE" }).click();
+    await selected.getByRole("button", { name: "YES, DELETE" }).click();
+    await until("the chat to go", async () => (await page.locator(".chat-item").count()) === before, 10000);
+    if ((await hostTitles()).includes("Throwaway chat")) throw new Error("the host still has the deleted chat");
+    await page.locator(".chat-pick").filter({ hasText: was }).first().click();
+    await until(`"${was}" open again`, async () => (await title()) === was, 10000);
   }],
   ["killing the engine brings it back, and the chat carries on", async () => {
     const before = pids("fake-engine.exe");

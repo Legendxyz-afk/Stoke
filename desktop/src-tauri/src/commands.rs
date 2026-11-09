@@ -275,6 +275,30 @@ pub fn stop(state: State<'_, AppState>, chat_id: String) {
     state.chat.stop(&chat_id);
 }
 
+/// Names a chat as the user typed it, made one line and at most 100 characters (`store::chat_name`); an empty name is
+/// refused, since a chat always has one. The chat keeps its place in the list. Returns the chat as it now is.
+#[tauri::command]
+pub fn rename_chat(state: State<'_, AppState>, chat_id: String, name: String) -> Result<Chat, String> {
+    let name = crate::store::chat_name(&name).ok_or("a chat's name cannot be empty")?;
+    let s = state.store.lock().unwrap();
+    if !s.rename_chat(&chat_id, &name).map_err(err)? {
+        return Err("no such chat".into());
+    }
+    s.get_chat(&chat_id).map_err(err)
+}
+
+/// Deletes a chat and every message in it; refused while a reply is being written in it (`ChatService::delete_chat`).
+#[tauri::command]
+pub fn delete_chat(state: State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    state.chat.delete_chat(&chat_id).map_err(err)
+}
+
+/// The ids of the chats whose name or any message contains `query` (`Store::search_chats`), in the list's order.
+#[tauri::command]
+pub fn search_chats(state: State<'_, AppState>, query: String) -> Result<Vec<String>, String> {
+    state.store.lock().unwrap().search_chats(&query).map_err(err)
+}
+
 /// Stores the chat's model, and nothing more (demo D9). It used to start the engine on it at once, so picking a model in the
 /// panel loaded it (the demo's log shows the switch 20 s before the next send); now the engine moves to a chat's model only
 /// when the user starts typing in the chat (`ChatService::prepare_model`) or sends. The model has to exist and be able to run,

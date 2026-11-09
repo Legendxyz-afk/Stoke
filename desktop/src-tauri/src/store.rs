@@ -214,6 +214,19 @@ fn short_title(text: &str) -> String {
     }
 }
 
+/// The longest name a chat can be given (`chat_name`), in characters.
+pub const CHAT_NAME_MAX: usize = 100;
+
+/// A name the user typed for a chat, as it is kept: one line (every run of white space, newlines included, made one space),
+/// trimmed, at most `CHAT_NAME_MAX` characters. None when nothing is left: a chat always has a name.
+pub fn chat_name(text: &str) -> Option<String> {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        return None;
+    }
+    Some(one_line.chars().take(CHAT_NAME_MAX).collect::<String>().trim_end().to_string())
+}
+
 fn refuse(msg: &str) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
@@ -360,6 +373,39 @@ impl Store {
             params![id, model_id, now_ms()],
         )?;
         Ok(())
+    }
+
+    /// Gives a chat the name the user chose (made one line by `chat_name` first). The chat keeps its place in the list:
+    /// `updated_ms` is not touched. False when there is no such chat.
+    pub fn rename_chat(&self, id: &str, title: &str) -> rusqlite::Result<bool> {
+        Ok(self.conn.execute("UPDATE chats SET title = ?2 WHERE id = ?1", params![id, title])? == 1)
+    }
+
+    /// Deletes a chat and, by the schema's ON DELETE CASCADE, every message in it, every version included, in one statement.
+    /// False when there is no such chat.
+    pub fn delete_chat(&self, id: &str) -> rusqlite::Result<bool> {
+        Ok(self.conn.execute("DELETE FROM chats WHERE id = ?1", [id])? == 1)
+    }
+
+    /// The ids of the chats whose name or any message (every version of a reply included) contains `query`, in the list's
+    /// order. Case is ignored for ASCII letters, as SQLite's LIKE does; `%`, `_` and `\` in the query are themselves.
+    pub fn search_chats(&self, query: &str) -> rusqlite::Result<Vec<String>> {
+        let mut pattern = String::with_capacity(query.len() + 2);
+        pattern.push('%');
+        for ch in query.chars() {
+            if matches!(ch, '%' | '_' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push('%');
+        let mut st = self.conn.prepare(
+            "SELECT id FROM chats WHERE title LIKE ?1 ESCAPE '\\' \
+             OR id IN (SELECT chat_id FROM messages WHERE content LIKE ?1 ESCAPE '\\') \
+             ORDER BY updated_ms DESC, rowid DESC",
+        )?;
+        let rows = st.query_map([pattern], |r| r.get::<_, String>(0))?;
+        rows.collect()
     }
 
     pub fn append_message(
@@ -772,5 +818,102 @@ more", MsgStatus::Done, None).unwrap();
         assert_eq!(s.pause_running_downloads().unwrap(), 0);
         s.delete_download("a").unwrap();
         assert_eq!(s.downloads().unwrap().len(), 3);
+    }
+
+    /// Two chats with a reply each, the second written to last (so the list shows it first).
+    fn two_chats_with_replies(s: &Store) -> (Chat, Chat) {
+        let (a, _, _) = chat_with_reply(s);
+        let b = s.create_chat("file:q", None).unwrap();
+        let u = s.append_message(&b.id, None, Role::User, "Plan the Q3 budget", MsgStatus::Done, None).unwrap();
+        s.append_message(&b.id, Some(&u.id), Role::Assistant, "Start from last year's numbers.", MsgStatus::Done, Some("file:q")).unwrap();
+        (s.get_chat(&a.id).unwrap(), s.get_chat(&b.id).unwrap())
+    }
+
+    fn order(s: &Store) -> Vec<String> {
+        s.list_chats().unwrap().into_iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn renaming_a_chat_changes_its_name_and_leaves_its_place_in_the_list() {
+        let s = Store::open_in_memory().unwrap();
+        let (a, b) = two_chats_with_replies(&s);
+        let before = order(&s);
+        assert_eq!(before, vec![b.id.clone(), a.id.clone()]);
+        assert!(s.rename_chat(&a.id, "Bitcoin entry").unwrap());
+        let a2 = s.get_chat(&a.id).unwrap();
+        assert_eq!(a2.title, "Bitcoin entry");
+        assert_eq!(a2.updated_ms, a.updated_ms, "a rename is not news: the chat keeps its place");
+        assert_eq!(order(&s), before);
+        assert!(!s.rename_chat("no-such-chat", "x").unwrap());
+    }
+
+    #[test]
+    fn a_chat_name_is_one_line_trimmed_and_at_most_100_characters() {
+        assert_eq!(chat_name("  Plan\n  for\tQ3  ").as_deref(), Some("Plan for Q3"));
+        assert_eq!(chat_name(" \n\t "), None);
+        assert_eq!(chat_name(""), None);
+        assert_eq!(chat_name(&"é".repeat(150)).unwrap().chars().count(), CHAT_NAME_MAX);
+    }
+
+    #[test]
+    fn a_chat_renamed_before_its_first_message_keeps_its_name() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_chat("file:q", None).unwrap();
+        assert!(s.rename_chat(&c.id, "Prices").unwrap());
+        s.append_message(&c.id, None, Role::User, "BTC just broke 68,400. Long or wait?", MsgStatus::Done, None).unwrap();
+        assert_eq!(s.get_chat(&c.id).unwrap().title, "Prices");
+    }
+
+    #[test]
+    fn deleting_a_chat_removes_it_and_every_message_in_it_and_nothing_else() {
+        let s = Store::open_in_memory().unwrap();
+        let (a, b) = two_chats_with_replies(&s);
+        // A second version of a's reply: a's messages point at each other both ways, a thread and siblings.
+        let path = s.active_path(&a.id).unwrap();
+        s.append_message(&a.id, Some(&path[0].id), Role::Assistant, "Verdict: WAIT.", MsgStatus::Done, Some("file:q")).unwrap();
+        let count = |s: &Store, chat: &str| -> i64 {
+            s.conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id = ?1", [chat], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count(&s, &a.id), 3);
+        assert!(s.delete_chat(&a.id).unwrap());
+        assert_eq!(count(&s, &a.id), 0);
+        assert!(s.get_chat(&a.id).is_err());
+        assert_eq!(order(&s), vec![b.id.clone()]);
+        assert_eq!(count(&s, &b.id), 2);
+        assert_eq!(s.active_path(&b.id).unwrap().len(), 2);
+        assert!(!s.delete_chat(&a.id).unwrap(), "a chat that is gone is not deleted twice");
+    }
+
+    #[test]
+    fn search_finds_a_chat_by_its_name_or_any_message_in_it_in_the_lists_order() {
+        let s = Store::open_in_memory().unwrap();
+        let (a, b) = two_chats_with_replies(&s);
+        let c = s.create_chat("file:q", None).unwrap(); // no message: found by its name only
+        assert!(s.rename_chat(&c.id, "Holiday ideas").unwrap());
+        assert_eq!(s.search_chats("hold").unwrap(), vec![a.id.clone()]); // "Verdict: HOLD." in a's reply, in any case
+        assert_eq!(s.search_chats("HOLIDAY").unwrap(), vec![c.id.clone()]);
+        assert_eq!(s.search_chats("q3").unwrap(), vec![b.id.clone()]); // b's name and its first message: b once
+        assert_eq!(s.search_chats("last year").unwrap(), vec![b.id.clone()]); // b's reply
+        assert_eq!(s.search_chats("o").unwrap(), order(&s)); // in every chat: all of them, in the list's order
+        assert!(s.search_chats("nothing like this").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_takes_percent_underscore_and_backslash_as_themselves() {
+        let s = Store::open_in_memory().unwrap();
+        let mk = |text: &str| {
+            let c = s.create_chat("file:q", None).unwrap();
+            s.append_message(&c.id, None, Role::User, text, MsgStatus::Done, None).unwrap();
+            c.id
+        };
+        let pct = mk("I am 100% sure");
+        mk("I am 100 x sure"); // what "100%" would match as a pattern
+        let under = mk("call my_function");
+        mk("call my function"); // what "y_f" would match as a pattern
+        let back = mk(r"C:\models");
+        mk("C:/models");
+        assert_eq!(s.search_chats("100%").unwrap(), vec![pct]);
+        assert_eq!(s.search_chats("y_f").unwrap(), vec![under]);
+        assert_eq!(s.search_chats(r"C:\m").unwrap(), vec![back]);
     }
 }

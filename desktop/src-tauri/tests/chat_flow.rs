@@ -129,6 +129,41 @@ async fn stop_cancels_the_generation_in_the_engine() {
     panic!("the engine never saw the connection close:\n{}", events(&w));
 }
 
+/// A chat with a reply under way is not deleted (the reply would go on writing into a chat that is gone); another chat is, at
+/// once; and once the reply has ended, so is this one.
+#[tokio::test]
+async fn a_chat_is_not_deleted_while_a_reply_is_being_written_in_it() {
+    let long = "word ".repeat(60);
+    let w = world("delete", &[("FAKE_ENGINE_REPLY", long.as_str()), ("FAKE_ENGINE_TOKEN_MS", "100")], 4096, fast());
+    let chat = new_chat(&w, &w.qwen);
+    let other = new_chat(&w, &w.qwen);
+    let (seen, sink) = collector();
+    let svc = w.svc.clone();
+    let c2 = chat.clone();
+    let task = tokio::spawn(async move { svc.send(&c2, "go", sink).await });
+    for _ in 0..200 {
+        if seen.lock().unwrap().iter().any(|e| matches!(e, StreamEvent::Token { .. })) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen.lock().unwrap().iter().any(|e| matches!(e, StreamEvent::Token { .. })), "the reply never started");
+
+    let e = w.svc.delete_chat(&chat).unwrap_err();
+    assert!(matches!(e, ChatError::DeleteWhileWriting), "{e:?}");
+    assert!(w.svc.store.lock().unwrap().get_chat(&chat).is_ok(), "the refused delete took the chat anyway");
+
+    w.svc.delete_chat(&other).unwrap();
+    assert!(w.svc.store.lock().unwrap().get_chat(&other).is_err());
+
+    w.svc.stop(&chat);
+    task.await.unwrap().unwrap();
+    w.svc.delete_chat(&chat).unwrap();
+    assert!(w.svc.store.lock().unwrap().get_chat(&chat).is_err());
+    assert!(w.svc.store.lock().unwrap().list_chats().unwrap().is_empty());
+    assert!(matches!(w.svc.delete_chat(&chat).unwrap_err(), ChatError::NoSuchChat));
+}
+
 #[tokio::test]
 async fn an_engine_crash_marks_the_reply_interrupted_and_the_next_send_works() {
     let marker = std::env::temp_dir().join(format!("lorren-crash-once-{}", std::process::id()));
