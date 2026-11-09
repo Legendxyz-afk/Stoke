@@ -49,7 +49,7 @@ test('the two sources build the catalog the table pins', async () => {
       url: 'https://huggingface.co/bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF/resolve/ae44f08e1392f39c0e474af10c3ff8355c8b6688/Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf',
       licence: { name: 'Apache-2.0', url: 'https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/blob/main/LICENSE' },
       source: { repo: 'bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF', commit: 'ae44f08e1392f39c0e474af10c3ff8355c8b6688', path: 'Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf' },
-      system_prompt: null, min_app_version: '0.1.0',
+      system_prompt: null, min_app_version: '0.1.0-beta.2',
     },
     {
       id: 'llama-3.2-3b-instruct-q4_k_m', name: 'Llama-3.2-3B-Instruct', version: 1,
@@ -58,7 +58,7 @@ test('the two sources build the catalog the table pins', async () => {
       url: 'https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/5ab33fa94d1d04e903623ae72c95d1696f09f9e8/Llama-3.2-3B-Instruct-Q4_K_M.gguf',
       licence: { name: 'Llama 3.2 Community License', url: 'https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct/blob/main/LICENSE.txt' },
       source: { repo: 'bartowski/Llama-3.2-3B-Instruct-GGUF', commit: '5ab33fa94d1d04e903623ae72c95d1696f09f9e8', path: 'Llama-3.2-3B-Instruct-Q4_K_M.gguf' },
-      system_prompt: null, min_app_version: '0.1.0',
+      system_prompt: null, min_app_version: '0.1.0-beta.2',
     },
   ])
   assert.equal(catalogText(built), `${JSON.stringify(built, null, 2)}\n`)
