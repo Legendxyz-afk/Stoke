@@ -48,6 +48,12 @@ export function readAt(ms: number, now = Date.now()): string {
 
 export const percent = (d: DownloadView) => (d.total > 0 ? Math.floor((d.done / d.total) * 100) : 0);
 
+/** Whether the disk has room for the entry with 1 GB to spare (the host's rule); true while the room is not known yet. */
+export const hasRoom = (e: CatalogEntry, room: DiskRoom | null) => room === null || e.size + GIB <= room.free_bytes;
+
+/** The states whose status in a row is an action, the panel's GET: a first download, one again after a failure, an update. */
+const ACTIONS: EntryState["kind"][] = ["get", "failed", "update"];
+
 /** The status pill: its word and its colour class. */
 export function statusWord(s: EntryState): [string, string] {
   switch (s.kind) {
@@ -72,12 +78,15 @@ const dur = (s: number) => {
 };
 
 /** The Discover section as it stands in the "discover" view: its head, the line about the catalog, the table. */
-export function DiscoverSection({ catalog, shown, state, selected, onSelect, onReadAgain }: {
+export function DiscoverSection({ catalog, shown, state, selected, room, onSelect, onGet, onReadAgain }: {
   catalog: CatalogView | null;
   shown: CatalogEntry[];
   state: (e: CatalogEntry) => EntryState;
   selected: string | null;
+  room: DiskRoom | null;
   onSelect: (id: string) => void;
+  /** The panel's GET, for the row's own: the click also reaches the row, so the panel shows the entry it started. */
+  onGet: (id: string) => void;
   onReadAgain: () => void;
 }) {
   const note = (text: string, again: boolean) => (
@@ -106,7 +115,16 @@ export function DiscoverSection({ catalog, shown, state, selected, onSelect, onR
           </div>
           {shown.length === 0 && <div className="dim mono" style={{ padding: "20px 22px", fontSize: 11 }}>No match in the catalog.</div>}
           {shown.map((e) => {
-            const [w, c] = statusWord(state(e));
+            const s = state(e);
+            const [w, c] = statusWord(s);
+            // Too little room: the button only selects the row (its click reaches the row), and the panel says how much is needed.
+            const roomOk = hasRoom(e, room);
+            const status = ACTIONS.includes(s.kind) ? (
+              <button className={`pill ${c}`} aria-label={`${w} ${e.name}`} aria-disabled={roomOk ? undefined : true}
+                      onClick={() => { if (roomOk) onGet(e.id); }}>{w}</button>
+            ) : (
+              <span className={`pill ${c}`}>{w}</span>
+            );
             return (
               <div key={e.id} role="row" className={`table-row clickable ${e.id === selected ? "selected" : ""}`}
                    style={{ gridTemplateColumns: DCOLS, height: 44 }} onClick={() => onSelect(e.id)}>
@@ -115,7 +133,7 @@ export function DiscoverSection({ catalog, shown, state, selected, onSelect, onR
                 <span className="mono">{e.quantization}</span>
                 <span className="mono num">{gb(e.size)}</span>
                 <span className="mono dim ell" title={e.licence.name}>{e.licence.name}</span>
-                <span className={`pill ${c}`}>{w}</span>
+                {status}
               </div>
             );
           })}
@@ -153,7 +171,7 @@ export function EntryPanel({ entry, state, room, refusal, onGet, onPause, onResu
 }) {
   const e = entry;
   const small = (t: ReactNode, cls = "") => <span className={`mono ${cls}`} style={{ fontSize: 11 }}>{t}</span>;
-  const roomOk = room === null || e.size + GIB <= room.free_bytes;
+  const roomOk = hasRoom(e, room);
   const need = `needs ${gb(e.size)}${room ? ` · ${gbn(room.free_bytes)} GB free` : ""}`;
   const getBlock = (
     <>

@@ -69,6 +69,10 @@ button, input, textarea, select { font-family: inherit; }
         font-size: 10px; letter-spacing: 0.08em; }
 .link:hover { color: var(--text); }
 .pill { font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.08em; border: 1px solid currentColor; padding: 3px 6px; text-align: center; }
+/* A pill that is an action (GET and UPDATE in a Discover row): the pill's look, a button's hover. Dimmed without disk room. */
+button.pill { background: none; cursor: pointer; line-height: inherit; }
+button.pill:hover { background: oklch(0.76 0.09 70 / 0.12); }
+button.pill[aria-disabled="true"] { opacity: 0.4; cursor: default; background: none; }
 .bar { height: 4px; background: var(--l24); position: relative; }
 .bar > i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); }
 .scroll { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--l30) transparent; }

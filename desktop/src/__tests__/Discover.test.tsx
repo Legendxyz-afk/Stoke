@@ -123,6 +123,29 @@ describe("Discover", () => {
     await waitFor(() => expect(within(row("Qwen3-4B-Instruct-2507")).getByText("GET")).toBeTruthy());
   });
 
+  it("the row's GET starts that row's download and the panel moves to it", async () => {
+    render(<Host start="discover" />);
+    await findRow("Llama-3.2-3B-Instruct");
+    // The panel shows Qwen (the first entry); the Llama row's own GET starts Llama, not the entry in the panel.
+    fireEvent.click(within(row("Llama-3.2-3B-Instruct")).getByRole("button", { name: "GET Llama-3.2-3B-Instruct" }));
+    await waitFor(() => expect(api.startDownload).toHaveBeenCalledWith("llama-3.2-3b"));
+    expect(api.startDownload).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Meta's Llama 3.2 3B Instruct.")).toBeTruthy(); // only the panel shows a description
+    expect((await screen.findAllByText("DOWNLOADING")).length).toBe(2); // the library row and the panel
+  });
+
+  it("with too little room the row's GET starts nothing and the panel says why", async () => {
+    vi.mocked(api.diskRoom).mockResolvedValue({ ...diskRoom, free_bytes: 2.5 * GIB });
+    render(<Host start="discover" />);
+    await findRow("Llama-3.2-3B-Instruct");
+    await screen.findByText("needs 2.3 GB · 2.5 GB free: free some space first"); // the room is known
+    const get = within(row("Llama-3.2-3B-Instruct")).getByRole("button", { name: "GET Llama-3.2-3B-Instruct" });
+    expect(get.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(get);
+    expect(await screen.findByText("needs 1.9 GB · 2.5 GB free: free some space first")).toBeTruthy();
+    expect(api.startDownload).not.toHaveBeenCalled();
+  });
+
   it("retry_in_ms_shows_the_retry_line", async () => {
     vi.mocked(api.downloads).mockResolvedValue([dl("qwen3-4b", { done: 1.2 * GIB, retry_in_ms: 4200 })]);
     render(<Host start="discover" />);
@@ -187,6 +210,17 @@ describe("Discover", () => {
     expect(screen.getByText("UPDATE AVAILABLE")).toBeTruthy();
     expect(screen.getByText("Version 2 is out; you have version 1. It is saved beside the old file.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "GET" }));
+    await waitFor(() => expect(api.startDownload).toHaveBeenCalledWith("qwen3-4b"));
+  });
+
+  it("the row's UPDATE starts the newer version", async () => {
+    const newer = { ...catalogView, entries: [{ ...qwenEntry, version: 2 }, llamaEntry] };
+    vi.mocked(api.refreshCatalog).mockResolvedValue(newer);
+    vi.mocked(api.models).mockResolvedValue([model({ id: "file:q", name: "Qwen3-4B-Instruct-2507-Q4_K_M", path: `M:/New Drive/ai_models/lorren/${qwenEntry.file}` })]);
+    vi.mocked(api.downloads).mockResolvedValue([dl("qwen3-4b", { state: "done", version: 1, done: qwenEntry.size })]);
+    render(<Host start="discover" />);
+    await findRow("Qwen3-4B-Instruct-2507");
+    fireEvent.click(within(row("Qwen3-4B-Instruct-2507")).getByRole("button", { name: "UPDATE Qwen3-4B-Instruct-2507" }));
     await waitFor(() => expect(api.startDownload).toHaveBeenCalledWith("qwen3-4b"));
   });
 

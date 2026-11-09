@@ -143,6 +143,7 @@ export function ModelsTab({ overview, view = "library", onView = () => {} }: {
       (e) => setRefusal({ id, text: message(e) }),
     );
   };
+  const get = (id: string) => attempt(id, () => api.startDownload(id));
   const cancel = (id: string) => {
     setRefusal(null);
     // The host emits no event for a cancel (the job and its row are gone), so the entry's view is dropped here.
@@ -205,8 +206,8 @@ export function ModelsTab({ overview, view = "library", onView = () => {} }: {
           {view === "library" ? (
             <DiscoverClosed onOpen={() => onView("discover")} />
           ) : (
-            <DiscoverSection catalog={catalog} shown={shown} state={stateOf} selected={entry?.id ?? null}
-                             onSelect={setEntryId} onReadAgain={readAgain} />
+            <DiscoverSection catalog={catalog} shown={shown} state={stateOf} selected={entry?.id ?? null} room={room}
+                             onSelect={setEntryId} onGet={get} onReadAgain={readAgain} />
           )}
         </div>
         {view === "discover" && (
@@ -224,7 +225,7 @@ export function ModelsTab({ overview, view = "library", onView = () => {} }: {
         ) : (
           entry && catalog && (
             <EntryPanel entry={entry} state={stateOf(entry)} room={room} refusal={refusal?.id === entry.id ? refusal.text : null}
-                        onGet={() => attempt(entry.id, () => api.startDownload(entry.id))}
+                        onGet={() => get(entry.id)}
                         onPause={() => attempt(entry.id, () => api.pauseDownload(entry.id))}
                         onResume={() => attempt(entry.id, () => api.resumeDownload(entry.id))}
                         onCancel={() => cancel(entry.id)}
