@@ -26,7 +26,10 @@ thiserror = "2.0.21"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem"] }
 tokio-util = "0.7.20"
 tauri-plugin-single-instance = "2.5.4"
-tauri-plugin-updater = "2.14.0"
+# Without its default `zip` feature (security audit 2026-11-09): the zip crate it pins (4.x) has extraction advisories
+# (RUSTSEC-2026-0367/0368/0369/0429), and on Windows the plugin reads a zip only for the old `.nsis.zip` bundles. The feed
+# serves the plain -setup.exe, which it installs without one (`extract_exe`). A macOS or Linux build needs `zip` back.
+tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["rustls-tls", "system-proxy"] }
 # The updater plugin's own signature library, at the version the plugin pins: `classify` (updater.rs) matches its error
 # type, so the two must be the same crate.
 minisign-verify = "=0.3.0"
