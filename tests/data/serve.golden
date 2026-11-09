@@ -141,6 +141,42 @@ Connection: close
 
 {"error":{"message":"unknown endpoint","type":"invalid_request_error","param":null,"code":null}}
 
+### GET /health from a web page (Origin -> 403)
+[curl exit 0]
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 116
+Connection: close
+
+{"error":{"message":"requests from web pages are refused","type":"invalid_request_error","param":null,"code":null}}
+
+### POST /v1/chat/completions from a web page (Origin -> 403)
+[curl exit 0]
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 116
+Connection: close
+
+{"error":{"message":"requests from web pages are refused","type":"invalid_request_error","param":null,"code":null}}
+
+### GET /v1/models under a rebound name (Host -> 403)
+[curl exit 0]
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+Content-Length: 116
+Connection: close
+
+{"error":{"message":"requests from web pages are refused","type":"invalid_request_error","param":null,"code":null}}
+
+### GET /health as localhost (Host -> 200)
+[curl exit 0]
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 16
+Connection: keep-alive
+
+{"status":"ok"}
+
 ### GET /v1/models
 [curl exit 0]
 HTTP/1.1 200 OK
@@ -329,6 +365,10 @@ stoke serve: POST /v1/chat/completions
 stoke serve: POST /v1/chat/completions
 stoke serve: GET /v1/chat/completions
 stoke serve: GET /nope
+stoke serve: GET /health
+stoke serve: POST /v1/chat/completions
+stoke serve: GET /v1/models
+stoke serve: GET /health
 stoke serve: GET /v1/models
 stoke serve: POST /v1/completions
 stoke serve: chat id=6 prompt=5 gen=8 finish=length
@@ -354,5 +394,5 @@ stoke serve: POST /v1/chat/completions
 stoke serve: chat id=14 prompt=15 gen=4 finish=stop
 stoke serve: POST /v1/chat/completions
 stoke serve: chat id=15 prompt=15 gen=4 finish=stop
-stoke serve: 25 requests completed, exiting
+stoke serve: 29 requests completed, exiting
 [server exit 0]

@@ -242,6 +242,43 @@ TEST(header_lookup_is_case_insensitive) {
     ASSERT_TRUE(http_header(&r, b, "x-absent", &vlen) == NULL);
 }
 
+/* The Host values a browser sends only for a page served by this machine
+ * (security audit 2026-11-09: DNS rebinding). A page that rebinds its own name
+ * to 127.0.0.1 still sends that name, so a server listening only on loopback
+ * refuses every name but these three, in any case, with or without a port. */
+TEST(host_is_loopback_accepts_the_loopback_names_with_or_without_a_port) {
+    ASSERT_TRUE(http_host_is_loopback(S("127.0.0.1:18139")));
+    ASSERT_TRUE(http_host_is_loopback(S("127.0.0.1")));
+    ASSERT_TRUE(http_host_is_loopback(S("localhost:8080")));
+    ASSERT_TRUE(http_host_is_loopback(S("LocalHost:8080")));
+    ASSERT_TRUE(http_host_is_loopback(S("localhost")));
+    ASSERT_TRUE(http_host_is_loopback(S("[::1]:8080")));
+    ASSERT_TRUE(http_host_is_loopback(S("[::1]")));
+}
+
+TEST(host_is_loopback_refuses_every_other_name) {
+    ASSERT_TRUE(!http_host_is_loopback(S("evil.example")));
+    ASSERT_TRUE(!http_host_is_loopback(S("evil.example:18139")));
+    /* names that START like a loopback name */
+    ASSERT_TRUE(!http_host_is_loopback(S("127.0.0.1.evil.example:80")));
+    ASSERT_TRUE(!http_host_is_loopback(S("localhost.evil.example")));
+    ASSERT_TRUE(!http_host_is_loopback(S("localhostx:80")));
+    /* a name that ENDS like one */
+    ASSERT_TRUE(!http_host_is_loopback(S("evil-localhost:80")));
+    /* a port that is not 1 to 5 digits */
+    ASSERT_TRUE(!http_host_is_loopback(S("127.0.0.1:")));
+    ASSERT_TRUE(!http_host_is_loopback(S("127.0.0.1:80x")));
+    ASSERT_TRUE(!http_host_is_loopback(S("localhost:123456")));
+    /* IPv6 in Host is bracketed; anything else is not this machine's name */
+    ASSERT_TRUE(!http_host_is_loopback(S("::1")));
+    ASSERT_TRUE(!http_host_is_loopback(S("[::1")));
+    ASSERT_TRUE(!http_host_is_loopback(S("")));
+}
+
+TEST(status_text_names_403) {
+    ASSERT_TRUE(strcmp(http_status_text(403), "Forbidden") == 0);
+}
+
 /* Last-wins, stated and tested rather than left to whichever way the loop
  * happens to run. It matters for exactly one header that reaches this server
  * (Connection), and a repeated Content-Length is rejected outright elsewhere

@@ -127,6 +127,13 @@ HttpParseStatus http_parse(const char* buf, size_t len, HttpRequest* out,
 const char* http_header(const HttpRequest* r, const char* buf, const char* name,
                         u32* out_len);
 
+/* Whether the value of a Host header names this machine's loopback interface:
+ * localhost, 127.0.0.1 or [::1] (in any case), optionally followed by ':' and a
+ * port of 1 to 5 digits. A browser sends any other name for a page served from
+ * elsewhere, DNS rebinding included (the page's own name, rebound to
+ * 127.0.0.1), so a server listening only on loopback refuses the request. */
+int http_host_is_loopback(const char* value, u32 len);
+
 /* The standard reason phrase for `status` ("Not Found"), or "Error" for a code
  * this server never emits. Kept beside the parser so the status codes it
  * chooses and the phrases the server writes cannot drift apart. */

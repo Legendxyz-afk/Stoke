@@ -423,10 +423,32 @@ const char* http_header(const HttpRequest* r, const char* buf, const char* name,
     return NULL;
 }
 
+int http_host_is_loopback(const char* value, u32 len) {
+    /* Exact names, never suffixes or prefixes: "localhost.evil.example" and
+     * "127.0.0.1.evil.example" are an attacker's names that merely begin with
+     * ours. The brackets on [::1] are required by the Host grammar; a bare
+     * "::1" is not a valid Host value, so it is refused rather than guessed. */
+    static const char* const names[] = {"localhost", "127.0.0.1", "[::1]"};
+    for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+        size_t n = strlen(names[k]);
+        if (len < n || !ci_eq(value, n, names[k])) continue;
+        if (len == n) return 1;
+        if (value[n] != ':') continue;
+        u32 digits = len - (u32)n - 1;
+        if (digits < 1 || digits > 5) return 0;
+        for (u32 i = (u32)n + 1; i < len; i++) {
+            if (value[i] < '0' || value[i] > '9') return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 const char* http_status_text(i32 status) {
     switch (status) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Content Too Large";

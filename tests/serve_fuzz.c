@@ -263,7 +263,7 @@ static void build_chat(Client* c, char* out, size_t cap, int completions) {
      * too and the read simply times out, which is also a fine outcome. */
     int close_it = pick(&c->rng, 4) != 0;
     snprintf(out, cap,
-             "POST /v1/%s HTTP/1.1\r\nHost: f\r\nContent-Type: application/json\r\n"
+             "POST /v1/%s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
              "Connection: %s\r\nContent-Length: %d\r\n\r\n%s",
              completions ? "completions" : "chat/completions",
              close_it ? "close" : "keep-alive", bn, body);
@@ -291,7 +291,7 @@ static void* client_main(void* arg) {
             case 3: { /* a cheap endpoint, to interleave short requests */
                 static const char* paths[] = {"/health", "/v1/models", "/nope",
                                               "/v1/chat/completions"};
-                snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: f\r\n\r\n",
+                snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
                          paths[pick(&c->rng, 4)]);
                 exchange(c, req, strlen(req), 1);
                 break;
@@ -313,7 +313,7 @@ static void* client_main(void* arg) {
                 };
                 const char* b = bad[pick(&c->rng, sizeof bad / sizeof bad[0])];
                 snprintf(req, sizeof req,
-                         "POST /v1/chat/completions HTTP/1.1\r\nHost: f\r\n"
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                          "Content-Length: %d\r\n\r\n%s",
                          (int)strlen(b), b);
                 exchange(c, req, strlen(req), 1);
@@ -322,7 +322,7 @@ static void* client_main(void* arg) {
 
             case 6: { /* truncated: a head that never ends */
                 snprintf(req, sizeof req,
-                         "POST /v1/chat/completions HTTP/1.1\r\nHost: f\r\nX-A: ");
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-A: ");
                 exchange(c, req, strlen(req), 0);
                 break;
             }
@@ -330,7 +330,7 @@ static void* client_main(void* arg) {
             case 7: { /* Content-Length lies -- more promised than sent */
                 const char* b = "{\"messages\":[]}";
                 snprintf(req, sizeof req,
-                         "POST /v1/chat/completions HTTP/1.1\r\nHost: f\r\n"
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                          "Content-Length: %d\r\n\r\n%s",
                          (int)strlen(b) + 500, b);
                 exchange(c, req, strlen(req), 0);
@@ -339,8 +339,8 @@ static void* client_main(void* arg) {
 
             case 8: { /* two requests in one write */
                 int n = snprintf(req, sizeof req,
-                                 "GET /health HTTP/1.1\r\nHost: f\r\n\r\n"
-                                 "GET /v1/models HTTP/1.1\r\nHost: f\r\n\r\n");
+                                 "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                                 "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
                 exchange(c, req, (size_t)n, 1);
                 break;
             }

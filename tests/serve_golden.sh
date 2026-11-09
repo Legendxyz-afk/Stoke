@@ -71,7 +71,7 @@ diffout="$builddir/serve_golden.diff"
 rm -f "$out" "$raw" "$srvlog" "$diffout"
 
 url="http://127.0.0.1:$port"
-n_requests=25
+n_requests=29
 
 # The first request has to outwait a 2.5GB model load, so it retries a refused
 # connection. Every later one does NOT: by then the server is up, and a retry
@@ -321,6 +321,34 @@ run_case "POST /v1/chat/completions (no messages -> 400)" \
 run_case "GET /v1/chat/completions (wrong method -> 405)" "$url/v1/chat/completions"
 
 run_case "GET /nope (unknown endpoint -> 404)" "$url/nope"
+
+# ---- the security audit of 2026-11-09: a web page must not be able to use this
+#      server. Every request a page makes carries Origin unless it is a GET or
+#      HEAD made without CORS (an <img>, a <script>, a same-origin fetch), and
+#      a script cannot remove it; the programs this server is for (Lorren, the
+#      OpenAI SDKs, curl) send none. A DNS-rebinding page's same-origin GETs
+#      carry no Origin but do carry the page's own name in Host, which a server
+#      listening only on loopback refuses. (A no-CORS GET from a page elsewhere
+#      names 127.0.0.1 and gets through; see server.c on why that is harmless.)
+#      ---------------------------------------------------------------------
+
+run_case "GET /health from a web page (Origin -> 403)" \
+    -H 'Origin: https://evil.example' "$url/health"
+
+# The attack itself: a no-cors POST a page may send without asking anyone,
+# text/plain so no preflight comes first. Refused before its body is read.
+run_case "POST /v1/chat/completions from a web page (Origin -> 403)" \
+    -X POST "$url/v1/chat/completions" -H 'Origin: https://evil.example' \
+    -H 'Content-Type: text/plain' \
+    -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}'
+
+run_case "GET /v1/models under a rebound name (Host -> 403)" \
+    -H 'Host: evil.example:18139' "$url/v1/models"
+
+# The loopback names pass with or without a port: curl's own Host,
+# 127.0.0.1:<port>, is every other case here.
+run_case "GET /health as localhost (Host -> 200)" \
+    -H 'Host: localhost' "$url/health"
 
 # ---- A5: the two endpoints gate item [1] names, and the one parameter the M0
 #      harness sends that this build does not implement -------------------------

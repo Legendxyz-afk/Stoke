@@ -32,7 +32,7 @@
 #include <string.h>
 
 #define HEALTH_REQ \
-    "GET /health HTTP/1.1\r\nHost: stoke\r\nConnection: keep-alive\r\n\r\n"
+    "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
 
 /* ⚠ VERY generous, and it was 30 s until one intermittent failure taught me
  * better. Every probe here exits the moment it has its answer, so a large
@@ -146,7 +146,7 @@ static int chat_request(char* out, size_t cap, const char* prompt,
     if (bn < 0 || (size_t)bn >= sizeof body) return -1;
 
     int rn = snprintf(out, cap,
-                      "POST /v1/chat/completions HTTP/1.1\r\nHost: stoke\r\n"
+                      "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                       "Content-Type: application/json\r\nContent-Length: %d\r\n"
                       "\r\n%s",
                       bn, body);

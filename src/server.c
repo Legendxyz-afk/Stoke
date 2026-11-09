@@ -188,6 +188,9 @@ typedef struct {
     size_t        max_pending;
     int           send_buffer;
     int           idle_secs;
+    /* Bound to 127.0.0.1, so every legitimate client names this machine's
+     * loopback in its Host header -- see refused_web_request(). */
+    int           loopback_only;
     /* What /v1/models reports. Derived from the GGUF's filename, because that
      * is the only name this server actually has -- it serves one file and
      * never routes on the `model` field a client sends. */
@@ -1397,8 +1400,52 @@ static int method_is(const HttpRequest* r, const char* buf, const char* want) {
     return r->method_len == n && memcmp(buf + r->method_off, want, n) == 0;
 }
 
+/* ▶▶ A WEB PAGE MAY NOT USE THIS SERVER. Security audit 2026-11-09.
+ *
+ * Nothing here authenticates: whoever reaches the port runs the model. On
+ * loopback that means this machine, but one program on this machine runs
+ * other people's code and can dial 127.0.0.1 -- the web browser. A page has
+ * two ways in, and each leaves a mark no client of this server leaves:
+ *
+ *   - AN ORDINARY CROSS-SITE REQUEST. A fetch() with a text/plain body is a
+ *     "simple" request: the browser sends it without asking first and only
+ *     hides the RESPONSE from the page, so the generation runs either way. The
+ *     browser marks every such request with an Origin header, and curl, the
+ *     OpenAI SDKs and Lorren's host never send one. Any Origin: 403, wherever
+ *     the server is bound.
+ *   - DNS REBINDING. The page's own name is re-pointed at 127.0.0.1, which
+ *     makes its requests same-origin, and a same-origin GET carries no Origin.
+ *     Its Host header still names the page's site. Bound to 127.0.0.1, every
+ *     legitimate client dials a loopback name, so any other Host: 403. Bound
+ *     elsewhere, the server was opened to the names its clients use for that
+ *     address, and the check would refuse exactly them.
+ *
+ * What still gets through, on purpose: a GET made without CORS (an <img>, a
+ * <script>) from a page elsewhere carries no Origin and names 127.0.0.1 in
+ * Host. It can reach only /health and /v1/models, both of which only read, and
+ * the browser shows the page nothing of the answer.
+ *
+ * Both lookups take the LAST header of that name, as every other header read
+ * here does. A browser sends exactly one Host, which a page cannot set, so a
+ * second Host line can only come from a client that could reach the port
+ * without one. */
+static int refused_web_request(const Server* sv, const HttpRequest* r,
+                               const char* buf) {
+    if (http_header(r, buf, "origin", NULL)) return 1;
+    if (!sv->loopback_only) return 0;
+    u32         len  = 0;
+    const char* host = http_header(r, buf, "host", &len);
+    return host && !http_host_is_loopback(host, len);
+}
+
 static void handle_request(Server* sv, Conn* c, const HttpRequest* r) {
     c->keep_alive = r->keep_alive;
+
+    if (refused_web_request(sv, r, c->in)) {
+        respond_error(c, 403, "invalid_request_error",
+                      "requests from web pages are refused");
+        return;
+    }
 
     if (path_is(r, c->in, "/health")) {
         if (!method_is(r, c->in, "GET")) {
@@ -1745,6 +1792,10 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
     sv.send_buffer = so.sse_send_buffer;
     sv.idle_secs   = so.idle_timeout_secs > 0 ? so.idle_timeout_secs
                                              : IDLE_TIMEOUT_SECS;
+    /* NULL is 127.0.0.1 (net.h). Any other --host, even another spelling of
+     * the same address, is typed out by someone choosing what to serve, and
+     * turns the Host check off. */
+    sv.loopback_only = !so.bind_addr || strcmp(so.bind_addr, "127.0.0.1") == 0;
     for (int i = 0; i < MAX_CONNS; i++) sv.conns[i].s = NET_INVALID_SOCK;
 
     sv.e = stoke_open(gguf_path, engine_opts);
