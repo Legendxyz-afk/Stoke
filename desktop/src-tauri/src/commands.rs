@@ -287,6 +287,18 @@ pub fn rename_chat(state: State<'_, AppState>, chat_id: String, name: String) ->
     s.get_chat(&chat_id).map_err(err)
 }
 
+/// Gives a chat its own instructions (`store::chat_instructions`: trimmed, at most 2,000 characters), sent as the system
+/// message of every turn in place of the model's prompt; empty text takes them away. Returns the chat as it now is.
+#[tauri::command]
+pub fn set_chat_instructions(state: State<'_, AppState>, chat_id: String, text: String) -> Result<Chat, String> {
+    let kept = crate::store::chat_instructions(&text)?;
+    let s = state.store.lock().unwrap();
+    if !s.set_chat_system_prompt(&chat_id, kept.as_deref()).map_err(err)? {
+        return Err("no such chat".into());
+    }
+    s.get_chat(&chat_id).map_err(err)
+}
+
 /// Deletes a chat and every message in it; refused while a reply is being written in it (`ChatService::delete_chat`).
 #[tauri::command]
 pub fn delete_chat(state: State<'_, AppState>, chat_id: String) -> Result<(), String> {

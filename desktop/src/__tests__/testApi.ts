@@ -72,6 +72,7 @@ export function mockApi() {
     chats: vi.fn(async () => []),
     chat: vi.fn(),
     renameChat: vi.fn(),
+    setChatInstructions: vi.fn(),
     deleteChat: vi.fn(async () => {}),
     searchChats: vi.fn(async (): Promise<string[]> => []),
     newChat: vi.fn(),

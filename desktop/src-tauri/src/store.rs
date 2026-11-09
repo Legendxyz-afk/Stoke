@@ -227,6 +227,23 @@ pub fn chat_name(text: &str) -> Option<String> {
     Some(one_line.chars().take(CHAT_NAME_MAX).collect::<String>().trim_end().to_string())
 }
 
+/// The most a chat's instructions can hold, in characters: about 500 tokens, which leaves a 4096-token context room for
+/// the history and the reply.
+pub const INSTRUCTIONS_MAX: usize = 2000;
+
+/// What the user wrote as a chat's instructions, as they are kept: trimmed at both ends, their lines as written. None when
+/// nothing is left, which gives the chat back the model's own prompt (if it has one). Refused past `INSTRUCTIONS_MAX`.
+pub fn chat_instructions(text: &str) -> Result<Option<String>, String> {
+    let kept = text.trim();
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    if kept.chars().count() > INSTRUCTIONS_MAX {
+        return Err("a chat's instructions can be at most 2,000 characters".into());
+    }
+    Ok(Some(kept.to_string()))
+}
+
 fn refuse(msg: &str) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
@@ -373,6 +390,12 @@ impl Store {
             params![id, model_id, now_ms()],
         )?;
         Ok(())
+    }
+
+    /// A chat's own instructions: sent as the system message of every turn, in place of the model's prompt (`chat.rs`
+    /// `send`, `system`); None gives the model's back. The chat keeps its place in the list. False when there is no such chat.
+    pub fn set_chat_system_prompt(&self, id: &str, prompt: Option<&str>) -> rusqlite::Result<bool> {
+        Ok(self.conn.execute("UPDATE chats SET system_prompt = ?2 WHERE id = ?1", params![id, prompt])? == 1)
     }
 
     /// Gives a chat the name the user chose (made one line by `chat_name` first). The chat keeps its place in the list:
@@ -915,5 +938,30 @@ more", MsgStatus::Done, None).unwrap();
         assert_eq!(s.search_chats("100%").unwrap(), vec![pct]);
         assert_eq!(s.search_chats("y_f").unwrap(), vec![under]);
         assert_eq!(s.search_chats(r"C:\m").unwrap(), vec![back]);
+    }
+
+    #[test]
+    fn a_chats_instructions_are_kept_and_cleared_and_leave_its_place_alone() {
+        let s = Store::open_in_memory().unwrap();
+        let (a, b) = two_chats_with_replies(&s);
+        let before = order(&s);
+        assert!(s.set_chat_system_prompt(&a.id, Some("Answer in short bullet points.")).unwrap());
+        let a2 = s.get_chat(&a.id).unwrap();
+        assert_eq!(a2.system_prompt.as_deref(), Some("Answer in short bullet points."));
+        assert_eq!(a2.updated_ms, a.updated_ms, "instructions are not news: the chat keeps its place");
+        assert_eq!(order(&s), before);
+        assert_eq!(s.get_chat(&b.id).unwrap().system_prompt, None);
+        assert!(s.set_chat_system_prompt(&a.id, None).unwrap());
+        assert_eq!(s.get_chat(&a.id).unwrap().system_prompt, None);
+        assert!(!s.set_chat_system_prompt("no-such-chat", Some("x")).unwrap());
+    }
+
+    #[test]
+    fn instructions_are_trimmed_keep_their_lines_and_have_a_ceiling() {
+        assert_eq!(chat_instructions("  Be brief.\n\n- bullets\n  ").unwrap().as_deref(), Some("Be brief.\n\n- bullets"));
+        assert_eq!(chat_instructions(" \n\t ").unwrap(), None);
+        assert_eq!(chat_instructions(&"é".repeat(INSTRUCTIONS_MAX)).unwrap().unwrap().chars().count(), INSTRUCTIONS_MAX);
+        let e = chat_instructions(&"é".repeat(INSTRUCTIONS_MAX + 1)).unwrap_err();
+        assert!(e.contains("2,000"), "{e}");
     }
 }

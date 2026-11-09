@@ -164,6 +164,33 @@ async fn a_chat_is_not_deleted_while_a_reply_is_being_written_in_it() {
     assert!(matches!(w.svc.delete_chat(&chat).unwrap_err(), ChatError::NoSuchChat));
 }
 
+/// The last request the engine was sent, as the JSON it was sent as.
+fn last_request(w: &World) -> serde_json::Value {
+    let all = events(w);
+    let line = all.lines().filter(|l| l.starts_with("request ")).last().expect("the engine was sent no request");
+    serde_json::from_str(&line["request ".len()..]).unwrap()
+}
+
+/// A chat's instructions go to the engine as the first message, the system one; cleared, there is none (this model has no
+/// prompt of its own).
+#[tokio::test]
+async fn a_chats_instructions_go_to_the_engine_as_its_system_message() {
+    let w = world("instructions", &[("FAKE_ENGINE_REPLY", "ok")], 4096, fast());
+    let chat = new_chat(&w, &w.qwen);
+    assert!(w.svc.store.lock().unwrap().set_chat_system_prompt(&chat, Some("Answer in short bullet points.")).unwrap());
+    let (_seen, sink) = collector();
+    w.svc.send(&chat, "go", sink.clone()).await.unwrap();
+    let sent = last_request(&w)["messages"].clone();
+    assert_eq!(sent[0], serde_json::json!({"role": "system", "content": "Answer in short bullet points."}), "{sent}");
+    assert_eq!(sent.as_array().unwrap().last().unwrap()["content"], "go");
+
+    assert!(w.svc.store.lock().unwrap().set_chat_system_prompt(&chat, None).unwrap());
+    w.svc.send(&chat, "again", sink).await.unwrap();
+    let sent = last_request(&w)["messages"].clone();
+    assert!(sent.as_array().unwrap().iter().all(|m| m["role"] != "system"), "{sent}");
+    assert_eq!(sent.as_array().unwrap().last().unwrap()["content"], "again");
+}
+
 #[tokio::test]
 async fn an_engine_crash_marks_the_reply_interrupted_and_the_next_send_works() {
     let marker = std::env::temp_dir().join(format!("lorren-crash-once-{}", std::process::id()));

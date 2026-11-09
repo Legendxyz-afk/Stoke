@@ -364,6 +364,17 @@ export function ChatTab({ overview, active: shown = true, onDiscover = () => {} 
       fail("renameChat", e, id);
     }
   };
+  /** The open chat's own instructions (empty text takes them away): they go with the next turn, not the one being written. */
+  const setInstructions = async (text: string) => {
+    const id = activeId;
+    if (!id) return;
+    try {
+      await api.setChatInstructions(id, text);
+      await reload(id);
+    } catch (e) {
+      fail("setChatInstructions", e, id);
+    }
+  };
   /** Deletes a chat. When it was the open one, the chat below it in the list opens (or the one above, for the last), or none. */
   const deleteChat = async (id: string) => {
     const at = chats.findIndex((c) => c.id === id);
@@ -475,7 +486,8 @@ export function ChatTab({ overview, active: shown = true, onDiscover = () => {} 
         )}
       </section>
       <ReplyPanel chat={chat} modelId={picker} models={models} overview={overview} live={live} busy={busy || noModel}
-                  last={lastAssistant ? statsOf(lastAssistant.message) : null} onModel={setModel} />
+                  last={lastAssistant ? statsOf(lastAssistant.message) : null} onModel={setModel}
+                  onInstructions={(text) => void setInstructions(text)} />
     </>
   );
 }

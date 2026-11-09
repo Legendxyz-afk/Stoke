@@ -776,6 +776,32 @@ const steps = [
     await page.locator(".chat-pick").filter({ hasText: was }).first().click();
     await until(`"${was}" open again`, async () => (await title()) === was, 10000);
   }],
+  // INSTRUCTIONS: a chat's own instructions reach the engine as the system message of its next turn, and CLEAR takes them away
+  // (this chat is on nexus, whose own Modelfile prompt may then be sent again: what is checked is that the instructions are gone).
+  ["a chat's instructions reach the engine as its system message, and CLEAR takes them away", async () => {
+    const panel = page.locator("aside.col.right");
+    const lastRequest = () => {
+      const lines = fs.readFileSync(path.join(WORK, "engine-events.log"), "utf8").split("\n").filter((l) => l.startsWith("request "));
+      return JSON.parse(lines[lines.length - 1].slice("request ".length));
+    };
+    const INSTRUCTIONS = "Answer in short bullet points.";
+    await panel.getByRole("button", { name: "EDIT" }).click();
+    await panel.getByRole("textbox", { name: "instructions" }).fill(INSTRUCTIONS);
+    await panel.getByRole("button", { name: "SAVE" }).click();
+    await panel.getByText(INSTRUCTIONS, { exact: true }).waitFor({ timeout: 5000 });
+    await sendMessage("With instructions.");
+    await waitIdle();
+    let sent = lastRequest().messages;
+    if (sent[0]?.role !== "system" || sent[0]?.content !== INSTRUCTIONS) throw new Error(`the engine was sent ${JSON.stringify(sent.slice(0, 2))}`);
+    if (sent[sent.length - 1]?.content !== "With instructions.") throw new Error(`the last request was not this turn's: ${JSON.stringify(sent.at(-1))}`);
+    await panel.getByRole("button", { name: "CLEAR" }).click();
+    await panel.getByText(/^None: /).waitFor({ timeout: 5000 });
+    await sendMessage("Without them.");
+    await waitIdle();
+    sent = lastRequest().messages;
+    if (sent[sent.length - 1]?.content !== "Without them.") throw new Error(`the last request was not this turn's: ${JSON.stringify(sent.at(-1))}`);
+    if (sent.some((m) => m.content === INSTRUCTIONS)) throw new Error(`the instructions were sent after CLEAR: ${JSON.stringify(sent[0])}`);
+  }],
   ["killing the engine brings it back, and the chat carries on", async () => {
     const before = pids("fake-engine.exe");
     if (before.length !== 1) throw new Error(`expected one engine, found ${before.length}`);

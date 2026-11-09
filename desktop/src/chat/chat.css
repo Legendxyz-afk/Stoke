@@ -50,3 +50,11 @@
 .chat-search { padding: 8px 20px; border-bottom: 1px solid var(--l20); }
 .chat-search input { width: 100%; box-sizing: border-box; background: var(--field); color: var(--text); border: 1px solid var(--l30);
                      padding: 6px 8px; font-family: var(--mono); font-size: 11px; }
+/* INSTRUCTIONS in the right panel (ReplyPanel.tsx): the open chat's own system prompt, its lines as written. */
+.section-head { display: flex; align-items: center; justify-content: space-between; }
+.section-actions { display: inline-flex; gap: 14px; }
+.instructions { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; color: var(--d80);
+                max-height: 9em; overflow-y: auto; }
+.instructions-note { font-size: 10.5px; line-height: 1.5; }
+.instructions-box { width: 100%; box-sizing: border-box; min-height: 96px; max-height: 240px; resize: vertical; background: var(--field);
+                    color: var(--text); border: 1px solid var(--l30); padding: 8px 10px; font-size: 12px; line-height: 1.5; }

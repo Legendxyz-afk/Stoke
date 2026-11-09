@@ -187,6 +187,7 @@ pub fn run() {
             commands::regenerate,
             commands::stop,
             commands::rename_chat,
+            commands::set_chat_instructions,
             commands::delete_chat,
             commands::search_chats,
             commands::set_chat_model,

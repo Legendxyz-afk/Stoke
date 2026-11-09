@@ -33,6 +33,9 @@ export const api = {
   stop: (chatId: string) => invoke<void>("stop", { chatId }),
   /** Names a chat: the host makes the name one line of at most 100 characters, refuses an empty one, and returns the chat. */
   renameChat: (chatId: string, name: string) => invoke<Chat>("rename_chat", { chatId, name }),
+  /** A chat's own instructions, sent as the system message of every turn in place of the model's prompt; empty text takes
+   *  them away. The host trims them and refuses more than 2,000 characters. */
+  setChatInstructions: (chatId: string, text: string) => invoke<Chat>("set_chat_instructions", { chatId, text }),
   /** Deletes a chat and every message in it; rejects while a reply is being written in it. */
   deleteChat: (chatId: string) => invoke<void>("delete_chat", { chatId }),
   /** The ids of the chats whose name or any message contains `query` (ASCII case ignored), in the list's order. */
