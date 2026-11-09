@@ -1,4 +1,5 @@
 import type { MessageView } from "../ipc/bindings/MessageView";
+import { CopyButton } from "./CopyButton";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { PendingStatus, type Pending } from "./Pending";
 
@@ -28,6 +29,8 @@ export function MessageRow({ mv, liveText, pending, onVersion }: {
         {(m.status === "stopped" || m.status === "interrupted" || m.status === "error") && (
           <span className={`pill status-${m.status}`}>{m.status.toUpperCase()}</span>
         )}
+        {/* Settled text only: a reply still being written would be copied cut short. */}
+        {liveText === null && !pending && m.content !== "" && <CopyButton text={m.content} label="copy message" />}
       </div>
       {m.role === "user" ? (
         <div className="msg-user">{text}</div>
@@ -38,7 +41,7 @@ export function MessageRow({ mv, liveText, pending, onVersion }: {
         <StreamingMarkdown text={text} />
       ) : (
         // A settled message is ONE parse of the whole text, with the exact semantics of the whole (lists, footnotes, references).
-        <Markdown text={text} />
+        <Markdown text={text} copyable />
       )}
       {m.status === "error" && m.stats.error && <div className="msg-error">{m.stats.error}</div>}
     </div>

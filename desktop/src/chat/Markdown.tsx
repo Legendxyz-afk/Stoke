@@ -7,6 +7,15 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { splitBlocks } from "./blocks";
+import { CopyButton } from "./CopyButton";
+
+/** The text of a hast node and everything under it: a code block's code, whatever spans the highlighter cut it into. */
+type HastNode = { type: string; value?: string; children?: HastNode[] };
+function textOf(node: HastNode | undefined): string {
+  if (!node) return "";
+  if (node.type === "text") return node.value ?? "";
+  return (node.children ?? []).map(textOf).join("");
+}
 
 /** rehype-highlight makes a lowlight with all of its ~37 languages every time it is attached, and a language's grammar is
  *  compiled the first time it is used, in THAT lowlight. react-markdown attaches its plugins on every render, so every render
@@ -22,8 +31,10 @@ const rehypeHighlightOnce = () => highlighter;
  *  Maths is `$$...$$` only (R58): Lorren's chats are about prices, and "entry $68,400, target $72,000" must not be read as a
  *  formula between two single dollar signs.
  *  Memoized: react-markdown parses its whole text on every render (~6 ms for a 900-character reply), and ChatTab re-renders
- *  on every keystroke and every streamed flush, so a piece whose text has not changed must not be parsed again. */
-export const MarkdownBody = memo(function MarkdownBody({ text }: { text: string }) {
+ *  on every keystroke and every streamed flush, so a piece whose text has not changed must not be parsed again.
+ *  `copyable` gives each code block a COPY button (its code, less the newline Markdown ends a block with): only on a settled
+ *  message, since a block still being written would be copied cut short. */
+export const MarkdownBody = memo(function MarkdownBody({ text, copyable = false }: { text: string; copyable?: boolean }) {
   return (
     <ReactMarkdown
       skipHtml
@@ -36,6 +47,15 @@ export const MarkdownBody = memo(function MarkdownBody({ text }: { text: string 
           </span>
         ),
         img: ({ alt }) => <span className="md-img">[image: {alt ?? ""}]</span>,
+        pre: ({ node, children }) =>
+          copyable ? (
+            <div className="code-block">
+              <pre>{children}</pre>
+              <CopyButton text={textOf(node as HastNode | undefined).replace(/\n$/, "")} label="copy code" />
+            </div>
+          ) : (
+            <pre>{children}</pre>
+          ),
       }}
     >
       {text}
@@ -44,10 +64,10 @@ export const MarkdownBody = memo(function MarkdownBody({ text }: { text: string 
 });
 
 /** A settled message: its whole text is ONE parse, with the exact semantics of Markdown (lists, footnotes, references). */
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({ text, copyable = false }: { text: string; copyable?: boolean }) {
   return (
     <div className="md">
-      <MarkdownBody text={text} />
+      <MarkdownBody text={text} copyable={copyable} />
     </div>
   );
 });

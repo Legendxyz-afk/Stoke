@@ -31,3 +31,7 @@
 .md-link { color: var(--shared); text-decoration: underline dotted; }
 .right select { background: var(--field); color: var(--text); border: 1px solid var(--l30); padding: 7px 8px;
                 font-family: var(--mono); font-size: 11px; }
+/* COPY (CopyButton.tsx): at the end of a settled message's head, and in the corner of each code block of a settled reply. */
+.msg-head .copy { margin-left: auto; }
+.code-block { position: relative; }
+.code-block .copy { position: absolute; top: 6px; right: 8px; padding: 2px 4px; background: var(--code); }
