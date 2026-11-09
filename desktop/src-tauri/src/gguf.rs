@@ -1,5 +1,5 @@
 //! Reads a GGUF file's header -- metadata and tensor table -- without touching the
-//! weights, and decides whether the frozen engine (src/ at b1ee6b3) can run it (spec §3.6).
+//! weights, and decides whether the frozen engine (src/ at b3e73a2) can run it (spec §3.6).
 //! The engine would stop with an error on an unsupported file anyway; this says why first.
 
 use std::collections::HashMap;

@@ -211,7 +211,7 @@ describe("the bars keep the full text of what they cut off", () => {
   it("the status bar names the parallel replies the engine runs, and says nothing before the first start", () => {
     const withSeqs = (seqs: number) => ({ ...overview, engine: { ...overview.engine, seqs } });
     const { rerender } = render(<StatusBar overview={withSeqs(8)} />);
-    expect(screen.getByText(/parallel/).textContent).toBe("engine frozen b1ee6b3 · ctx 4096 · 8 parallel");
+    expect(screen.getByText(/parallel/).textContent).toBe("engine frozen b3e73a2 · ctx 4096 · 8 parallel");
     rerender(<StatusBar overview={withSeqs(0)} />);
     expect(screen.queryByText(/parallel/)).toBeNull();
   });

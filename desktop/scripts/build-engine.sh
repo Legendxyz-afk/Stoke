@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
-# Builds lorren-engine.exe: the FROZEN engine (src/ exactly as at b1ee6b3), statically linked.
+# Builds lorren-engine.exe: the FROZEN engine (src/ exactly as at b3e73a2: the m7 freeze b1ee6b3 plus the 2026-11-09 web-page refusal), statically linked.
 # Run from Git Bash (the Makefile needs sh + mkdir -p). Never edits src/ or the Makefile:
 # BUILDDIR and LDFLAGS are command-line overrides.
 set -eu
-FREEZE=b1ee6b3
+FREEZE=b3e73a2
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 if ! git diff --quiet "$FREEZE" -- src/; then
