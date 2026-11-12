@@ -755,11 +755,17 @@ static void finish_chat(Server* sv, Conn* c, int32_t finish) {
     conn_release_request(sv, c);
 }
 
-/* Reads one message out of the JSON. Returns 0 and fills `m`, or non-zero with
- * `why` set. The pointers land INSIDE the request buffer, which is exactly
- * where they must stay until templating copies the ids out. */
+/* One message's two string nodes, validated and not yet decoded. */
+typedef struct {
+    const JsonNode* role;
+    const JsonNode* content;
+} MsgNodes;
+
+/* Validates one message of the JSON. Returns 0 and fills `m`, or non-zero with
+ * `why` set. Nothing is decoded here: see handle_chat, which decodes every
+ * message into one buffer once all of them are known to be well-formed. */
 static int read_message(const JsonDoc* d, const char* body, const JsonNode* n,
-                        stoke_chat_message* m, const char** why) {
+                        MsgNodes* m, const char** why) {
     if (!n || n->type != JSON_OBJ) {
         *why = "each element of 'messages' must be an object";
         return -1;
@@ -776,16 +782,8 @@ static int read_message(const JsonDoc* d, const char* body, const JsonNode* n,
         *why = "each message needs a string 'content'";
         return -1;
     }
-    m->role        = body + role->start;
-    m->role_len    = role->end - role->start;
-    m->content     = body + content->start;
-    m->content_len = content->end - content->start;
-
-    /* ⚠ The template is applied to the RAW slice, escapes and all. Anything
-     * else would mean decoding into a second buffer that must then outlive the
-     * request; the escape sequences that survive are ordinary text to the
-     * tokenizer, and no turn marker can be forged through them because
-     * tok_apply_chatml encodes each message separately by construction. */
+    m->role    = role;
+    m->content = content;
     return 0;
 }
 
@@ -1124,26 +1122,80 @@ static void handle_chat(Server* sv, Conn* c, const HttpRequest* r) {
         return;
     }
 
+    uint32_t            n_msgs = msgs->n_children;
+    MsgNodes*           mn     = (MsgNodes*)malloc(n_msgs * sizeof *mn);
     stoke_chat_message* cm =
-        (stoke_chat_message*)malloc(msgs->n_children * sizeof *cm);
-    if (!cm) {
+        (stoke_chat_message*)malloc(n_msgs * sizeof *cm);
+    if (!mn || !cm) {
+        free(mn);
+        free(cm);
         respond_error(c, 500, "server_error", "out of memory");
         return;
     }
-    for (uint32_t i = 0; i < msgs->n_children; i++) {
+    /* json_at walks the array from its head, so taking element i costs i
+     * steps; walking the sibling chain once keeps a long chat linear. */
+    const JsonNode* it = json_at(&d, msgs, 0);
+    for (uint32_t i = 0; i < n_msgs; i++) {
         const char* why = NULL;
-        if (read_message(&d, body, json_at(&d, msgs, i), &cm[i], &why) != 0) {
+        if (read_message(&d, body, it, &mn[i], &why) != 0) {
             respond_error(c, 400, "invalid_request_error", why);
+            free(mn);
             free(cm);
             return;
         }
+        it = (it && it->next_sibling != JSON_NONE) ? &d.nodes[it->next_sibling]
+                                                    : NULL;
     }
 
-    int64_t bound = stoke_chat_template_bound(cm, (int32_t)msgs->n_children);
+    /* ▶▶ EVERY ROLE AND CONTENT IS JSON-DECODED BEFORE IT IS TEMPLATED. Audit
+     * 2026-11-12, E-019. This used to hand the template the RAW slice, escapes
+     * and all, so a newline reached the model as a backslash and an `n`, a
+     * quote as a backslash and a quote, and a client that escapes non-ASCII
+     * (Python's json.dumps does by default) sent every such character as six
+     * bytes of hex. JSON cannot carry a raw newline, so that was every
+     * multi-line message, every code block, and every earlier answer of the
+     * model fed back to it in the history. /v1/completions always decoded; the
+     * two endpoints now agree about what a string is.
+     *
+     * One buffer holds every decoded string, and it lives only until the
+     * template has copied the ids out. Decoding never grows a string (each
+     * escape is longer than what it stands for), so the total is at most the
+     * body, which the HTTP layer caps at 1 MiB.
+     *
+     * No turn marker can be forged by decoding: a client could always send
+     * the literal characters of one unescaped, and tok_apply_chatml encodes
+     * each message's text separately from the markers it adds. */
+    size_t total = 0;
+    for (uint32_t i = 0; i < n_msgs; i++) {
+        total += (size_t)json_string(body, mn[i].role, NULL, 0);
+        total += (size_t)json_string(body, mn[i].content, NULL, 0);
+    }
+    char* text = (char*)malloc(total ? total : 1);
+    if (!text) {
+        free(mn);
+        free(cm);
+        respond_error(c, 500, "server_error", "out of memory");
+        return;
+    }
+    size_t at = 0;
+    for (uint32_t i = 0; i < n_msgs; i++) {
+        i64 rl = json_string(body, mn[i].role, text + at, total - at);
+        cm[i].role     = text + at;
+        cm[i].role_len = (size_t)rl;
+        at += (size_t)rl;
+        i64 cl = json_string(body, mn[i].content, text + at, total - at);
+        cm[i].content     = text + at;
+        cm[i].content_len = (size_t)cl;
+        at += (size_t)cl;
+    }
+    free(mn);
+
+    int64_t bound = stoke_chat_template_bound(cm, (int32_t)n_msgs);
     if (bound <= 0) {
         respond_error(c, 400, "invalid_request_error",
                       "messages are too large to template");
         free(cm);
+        free(text);
         return;
     }
 
@@ -1151,12 +1203,13 @@ static void handle_chat(Server* sv, Conn* c, const HttpRequest* r) {
     if (!ids) {
         respond_error(c, 500, "server_error", "out of memory");
         free(cm);
+        free(text);
         return;
     }
-    int32_t n_prompt = stoke_apply_chat_template(sv->e, cm,
-                                                 (int32_t)msgs->n_children, ids,
-                                                 (int32_t)bound);
+    int32_t n_prompt = stoke_apply_chat_template(sv->e, cm, (int32_t)n_msgs,
+                                                 ids, (int32_t)bound);
     free(cm);
+    free(text);
     if (n_prompt <= 0) {
         free(ids);
         if (n_prompt == STOKE_ERR_NO_TEMPLATE) {
@@ -1321,10 +1374,10 @@ static void handle_completions(Server* sv, Conn* c, const HttpRequest* r) {
         return;
     }
 
-    /* Decoded out of the JSON rather than used raw: unlike a chat message --
-     * whose escapes are handed to the template as ordinary text -- a
-     * completion's prompt IS the model's input verbatim, so `\n` must be a
-     * newline here and not two characters. */
+    /* Decoded out of the JSON rather than used raw, exactly as a chat message
+     * is (see handle_chat): a completion's prompt IS the model's input
+     * verbatim, so an escaped newline must be a newline here and not two
+     * characters. */
     i64 need = json_string(body, pn, NULL, 0);
     if (need < 0) {
         respond_error(c, 400, "invalid_request_error", "'prompt' is not a string");
