@@ -2262,7 +2262,7 @@ static u32 model_argmax(const f32* logits, u64 n) {
  * identical `model_argmax` it always took. There is no shared mode flag to
  * leave set by accident. */
 static u32 pick_next(const SampleParams* sp, const Model* m, u32 pos,
-                     const u32* history, u32 n_history, f32* scratch) {
+                     const u32* history, u32 n_history, SampleScratch* scratch) {
     if (!sp) return model_argmax(m->scratch.s_logits, m->n_vocab);
     return sample_token(sp, pos, m->scratch.s_logits, m->n_vocab, history,
                         n_history, scratch);
@@ -2311,12 +2311,20 @@ u32 model_generate_sampled(Model* m, Kv* kv, const u32* prompt_ids, u32 n_prompt
      * and cleared to 0xFFFFFFFF -- 0 is a real vocabulary id, and a history
      * pre-filled with it would penalise that token at every position nothing
      * has written yet. Allocated once per generation, never per token. */
-    f32* samp_scratch = NULL;
-    u32* samp_hist    = NULL;
+    SampleScratch  samp_sc      = {NULL, NULL};
+    SampleScratch* samp_scratch = NULL;
+    u32*           samp_hist    = NULL;
     if (sp) {
-        samp_scratch = (f32*)xcalloc(m->n_vocab, sizeof(f32));
+        samp_sc.v    = (f32*)xcalloc(m->n_vocab, sizeof(f32));
+        samp_sc.idx  = (u32*)xcalloc(m->n_vocab, sizeof(u32));
+        samp_scratch = &samp_sc;
         samp_hist    = (u32*)xcalloc((size_t)n_prompt + n_gen, sizeof(u32));
         for (u64 i = 0; i < (u64)n_prompt + n_gen; i++) samp_hist[i] = 0xFFFFFFFFu;
+        /* samp_hist[q] is the token AT position q, the prompt included: the
+         * repeat penalty's window reaches into the prompt, as llama.cpp's does
+         * (audit 2026-11-12, E-007). stoke.c's slots fill theirs the same way
+         * -- the two paths must agree byte for byte for one seed. */
+        memcpy(samp_hist, prompt_ids, (size_t)n_prompt * sizeof(u32));
     }
 
     prefill_range(m, kv, prompt_ids, 0u, n_prompt, dump_dir, m->scratch.s_xout);
@@ -2339,7 +2347,7 @@ u32 model_generate_sampled(Model* m, Kv* kv, const u32* prompt_ids, u32 n_prompt
      * (perfectly fluent) continuation from the server for the same seed --
      * found by running both and diffing, not by reading. */
     u32 next_id = pick_next(sp, m, pos - 1u, samp_hist, pos, samp_scratch);
-    if (samp_hist) samp_hist[pos - 1u] = next_id;
+    if (samp_hist) samp_hist[pos] = next_id; /* the id occupies `pos` */
     out_ids[0] = next_id;
     u32 count = 1;
 
@@ -2359,11 +2367,12 @@ u32 model_generate_sampled(Model* m, Kv* kv, const u32* prompt_ids, u32 n_prompt
             record_top5(m->scratch.s_logits, m->n_vocab, probe_all + (size_t)count * 5u);
         }
         next_id = pick_next(sp, m, pos - 1u, samp_hist, pos, samp_scratch);
-        if (samp_hist) samp_hist[pos - 1u] = next_id;
+        if (samp_hist && pos < n_prompt + n_gen) samp_hist[pos] = next_id;
         out_ids[count] = next_id;
         count++;
     }
-    free(samp_scratch);
+    free(samp_sc.v);
+    free(samp_sc.idx);
     free(samp_hist);
 
     if (timing != NULL) {

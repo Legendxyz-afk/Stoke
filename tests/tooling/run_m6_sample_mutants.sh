@@ -39,6 +39,23 @@ if [ ! -f "$MODEL" ]; then
     exit 0
 fi
 
+# ▶▶ RETIRED 2026-11-12 (audit E-006 and E-007), BOTH MUTANTS, AND WHY. Each
+# broke a property that used to surface as WRONG TEXT, and no longer can:
+#   - NO_SLOT_RELEASE: the slot table held max_seqs entries, so a slot never
+#     given back made later sampled requests run GREEDY, and [F] caught that.
+#     The table now GROWS (E-006: more live sampled requests than max_seqs
+#     ran greedy BY DESIGN, so the fixed table was the defect), and a missing
+#     release now costs memory, not answers -- no output-reading case sees it.
+#   - STALE_HISTORY: a reused slot's leftovers below a shorter prompt were
+#     read by the penalty, and [G] caught that. The penalty window is now
+#     filled from the request's OWN prompt (E-007), so every position any
+#     window reads was written by the request itself: the mutant is
+#     EQUIVALENT.
+# The mutant code left src/stoke.c with them. Running this leg would report
+# "NOT caught" for defects the code no longer has, so it says so and stops.
+echo "run_m6_sample_mutants: RETIRED 2026-11-12 (audit E-006/E-007) -- see the note in this file"
+exit 0
+
 MUTANTS="NO_SLOT_RELEASE STALE_HISTORY"
 
 # What each mutant breaks, which case is supposed to notice, and therefore what

@@ -557,10 +557,12 @@ static void cmd_run(int argc, char** argv) {
         } else if (strcmp(argv[i], "--top-k") == 0) {
             if (i + 1 >= argc) fatal("stoke run: --top-k needs a count");
             long long v = strtoll(argv[++i], NULL, 10);
-            /* 512 is sample.c's own candidate cap: a larger number would be
-             * silently answered as 512, so it is refused instead. */
-            if (v < 0 || v > 512)
-                fatal("stoke run: --top-k %lld out of range [0,512]", v);
+            /* Any count: sample.c honours a top_k above its 512 fast path
+             * exactly since audit 2026-11-12 (E-008), and 0 -- or anything
+             * past the vocabulary -- means no truncation by rank. */
+            if (v < 0 || v > (long long)UINT32_MAX)
+                fatal("stoke run: --top-k %lld out of range [0,%u]", v,
+                      (unsigned)UINT32_MAX);
             samp.top_k = (u32)v;
         } else if (strcmp(argv[i], "--top-p") == 0) {
             if (i + 1 >= argc) fatal("stoke run: --top-p needs a number");

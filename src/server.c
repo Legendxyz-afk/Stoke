@@ -975,17 +975,16 @@ static int parse_body(Server* sv, Conn* c, const HttpRequest* r, JsonDoc* d,
         sp->top_p = (float)v;
     }
 
-    /* top_k. ⚠ THE UPPER BOUND IS THE SAMPLER'S OWN CANDIDATE CAP, AND IT IS
-     * REFUSED RATHER THAN APPLIED SILENTLY: sample.c considers at most 512
-     * candidates, so `top_k: 1000` would be answered as 512 and the client
-     * would never learn that the number they tuned stopped mattering. */
+    /* top_k. Any whole number: 0 -- or anything past the vocabulary -- is no
+     * truncation by rank. Until audit 2026-11-12 (E-008) the sampler cut every
+     * draw to its top 512 candidates whatever was asked, so this refused a
+     * larger top_k rather than answer it as 512; the sampler now honours it
+     * exactly, and the refusal went with the cap. */
     got = number_member(c, d, body, root, "top_k", &v);
     if (got < 0) return -1;
     if (got) {
-        if (!(v >= 0.0 && v <= 512.0) || v != (double)(uint32_t)v) {
-            refuse_range(c, "top_k", v,
-                         "a whole number between 0 and 512 (the sampler's "
-                         "candidate cap)");
+        if (!(v >= 0.0 && v <= 4294967295.0) || v != (double)(uint32_t)v) {
+            refuse_range(c, "top_k", v, "a whole number, 0 or more");
             return -1;
         }
         sp->top_k = (uint32_t)v;

@@ -50,17 +50,12 @@
 #define MAX_IDS  512
 #define MAX_RUN  4
 
-/* max_seqs, and therefore the number of sampling slots. Small on purpose: case
- * [F] runs more sampled requests than there are slots, so a slot that is never
- * released turns into a wrong answer instead of into a bigger array.
- *
- * ⚠ THE VALUE IS ARITHMETIC, NOT A ROUND NUMBER, AND THE MUTATION LEG PROVED
- * IT. Cases [B]..[E] submit five sampled requests (1 + 2 + 1 + 1). At 4 this
- * file still caught a slot that is never reclaimed -- but it caught it in [E],
- * so [F], the case written for exactly that defect, never ran and stayed
- * unproven. One more than five puts the wall inside [F] where it belongs. A
- * future case that samples must raise this by the same amount, and
- * tests/tooling/run_m6_sample_mutants.sh fails loudly if it does not. */
+/* max_seqs, and therefore the INITIAL number of sampling slots. Since audit
+ * 2026-11-12 (E-006) the table grows instead of letting a request past it run
+ * greedy, so this no longer sets a wall for [F] to hit (the mutation leg that
+ * proved where the wall sat is retired, with its reason, in
+ * tests/tooling/run_m6_sample_mutants.sh). It sets how far past the initial
+ * table case [I] runs: MAX_SEQS + 2 sampled requests at once. */
 #define MAX_SEQS 6
 
 static stoke_engine* g_e;
@@ -75,6 +70,9 @@ static int fail(const char* what) {
 typedef struct {
     uint64_t id;
     uint32_t n_prompt;   /* 0 => the whole prompt. Case [G] needs two lengths. */
+    /* A different prompt altogether (case [H]); NULL => g_ids. */
+    const uint32_t* prompt;
+    uint32_t        prompt_n;
     float    temperature;
     uint32_t top_k;
     float    top_p;
@@ -94,8 +92,9 @@ static int drive(Run* r, int n) {
         memset(&q, 0, sizeof q);
         q.size           = sizeof q;
         q.id             = r[i].id;
-        q.prompt_ids     = g_ids;
-        q.n_prompt       = r[i].n_prompt ? r[i].n_prompt : (uint32_t)g_n_ids;
+        q.prompt_ids     = r[i].prompt ? r[i].prompt : g_ids;
+        q.n_prompt       = r[i].prompt ? r[i].prompt_n
+                         : r[i].n_prompt ? r[i].n_prompt : (uint32_t)g_n_ids;
         q.max_tokens     = MAX_TOK;
         /* ▶ EOS DISABLED. A hot temperature can draw the end token, and a run
          * that stopped after two tokens would compare equal to another that
@@ -331,11 +330,11 @@ int main(int argc, char** argv) {
     g_cases++;
 
     /* ---- [F] slots come back -------------------------------------------- *
-     * ▶▶ THE CASE THIS FILE WAS WRITTEN FOR. There are MAX_SEQS sampling
-     * slots and eleven sampled requests have now run. If a finished request's
-     * slot is never reclaimed, the fifth onwards finds none free and runs
-     * GREEDY -- no error, no warning, fluent text, wrong answer. Each of these
-     * carries [C]'s seed, so a fallback to greedy is exactly what is caught. */
+     * Eight sampled requests in a row, each carrying [C]'s seed, so a request
+     * that ran with no params -- or with a previous occupant's -- is caught.
+     * (It was written for a fixed table, where a slot never reclaimed made the
+     * fifth onwards run GREEDY. The table grows since E-006, so a lost release
+     * now costs memory rather than answers; [I] holds the capacity side.) */
     for (int i = 0; i < 8; i++) {
         Run again;
         memset(&again, 0, sizeof again);
@@ -412,8 +411,124 @@ int main(int argc, char** argv) {
            g2.n_prompt);
     g_cases++;
 
-    if (g_cases != 7) {
-        fprintf(stderr, "abi_sample: FAIL only %d of 6 cases ran\n", g_cases);
+    /* ---- [H] the penalty window includes the PROMPT (audit E-007) -------- *
+     * llama.cpp feeds every prompt token into the sampler before the first
+     * draw, so its repeat penalty already bites on the FIRST generated token.
+     * This engine's history held generated tokens only, so the first token was
+     * never penalised and anything the prompt said could be said again at
+     * once. A counting prompt makes that observable: its greedy continuation
+     * begins with a token the prompt is full of. */
+    {
+        uint32_t cnt[64];
+        int32_t  n_cnt = stoke_tokenize(g_e, "1, 2, 3, 4, 5, 6, 7, 8, 9", -1, 0,
+                                        cnt, 64);
+        if (n_cnt <= 0 || n_cnt > 64) { stoke_close(g_e); return fail("tokenize(H)"); }
+        Run h0, h1;
+        memset(&h0, 0, sizeof h0);
+        h0.id = 300; h0.prompt = cnt; h0.prompt_n = (uint32_t)n_cnt;
+        if (drive(&h0, 1) != 0) { stoke_close(g_e); return fail("drive(H0)"); }
+        int in_prompt = 0;
+        for (int32_t i = 0; i < n_cnt; i++) {
+            if (cnt[i] == h0.got[0]) in_prompt = 1;
+        }
+        /* ⚠ ANTI-VACUITY: if the greedy first token is not IN the prompt, a
+         * penalty that ignored the prompt would also leave it alone, and the
+         * assertion below could not tell the two apart. */
+        if (!in_prompt) {
+            fprintf(stderr, "abi_sample: FAIL [H] the greedy first token %u does "
+                            "not occur in the prompt, so this case cannot grade "
+                            "anything -- a FIXTURE problem\n", h0.got[0]);
+            stoke_close(g_e);
+            return 1;
+        }
+        h1 = h0;
+        h1.id = 301; h1.repeat_penalty = 100.0f;
+        if (drive(&h1, 1) != 0) { stoke_close(g_e); return fail("drive(H1)"); }
+        if (h1.got[0] == h0.got[0]) {
+            fprintf(stderr, "abi_sample: FAIL [H] under repeat_penalty 100 the "
+                            "first token is still %u, which the prompt contains "
+                            "-- the prompt is not in the penalty window\n",
+                    h1.got[0]);
+            stoke_close(g_e);
+            return 1;
+        }
+        printf("abi_sample: [H] the first token avoids the prompt's tokens "
+               "under the penalty (%u -> %u)\n", h0.got[0], h1.got[0]);
+        g_cases++;
+    }
+
+    /* ---- [I] more live sampled requests than max_seqs (audit E-006) ------ *
+     * Sampling params lived in a table of max_seqs slots, and admission is by
+     * free KV blocks, not by sequence count -- so more than max_seqs requests
+     * can be live at once, and every one past the table ran GREEDY for its
+     * whole life: no error, fluent text. Each request here carries [C]'s seed,
+     * so a fallback is exactly what is caught. */
+    {
+        Run many[MAX_SEQS + 2];
+        memset(many, 0, sizeof many);
+        for (int i = 0; i < MAX_SEQS + 2; i++) {
+            many[i].id          = 400 + (uint64_t)i;
+            many[i].temperature = 2.5f;
+            many[i].seed        = 20260829u;
+        }
+        if (drive(many, MAX_SEQS + 2) != 0) { stoke_close(g_e); return fail("drive(I)"); }
+        for (int i = 0; i < MAX_SEQS + 2; i++) {
+            if (!same(&many[i], &pair[0])) {
+                fprintf(stderr, "abi_sample: FAIL [I] request %d of %d running "
+                                "together did not reproduce [C]'s stream%s\n",
+                        i + 1, MAX_SEQS + 2,
+                        same(&many[i], &greedy)
+                            ? " -- it IS the greedy stream: it ran without its "
+                              "sampling params"
+                            : "");
+                stoke_close(g_e);
+                return 1;
+            }
+        }
+        printf("abi_sample: [I] %d sampled requests at once (max_seqs %d), all "
+               "reproduced [C]\n", MAX_SEQS + 2, MAX_SEQS);
+        g_cases++;
+    }
+
+    /* ---- [J] a burst of submits larger than the old 256-deep queue (E-006) -
+     * Params wait in a queue from stoke_submit until the next step claims
+     * them; it was a fixed 256 entries and a fuller queue dropped them -- the
+     * request ran greedy. 299 fillers are submitted and cancelled before any
+     * step (they never run), then the request that matters arrives 300th. */
+    {
+        for (int i = 0; i < 299; i++) {
+            stoke_request q;
+            memset(&q, 0, sizeof q);
+            q.size        = sizeof q;
+            q.id          = 1000 + (uint64_t)i;
+            q.prompt_ids  = g_ids;
+            q.n_prompt    = (uint32_t)g_n_ids;
+            q.max_tokens  = MAX_TOK;
+            q.eos_id      = -1;
+            q.temperature = 1.0f;
+            q.seed        = 1;
+            if (stoke_submit(g_e, &q) != STOKE_OK) { stoke_close(g_e); return fail("submit(J)"); }
+            if (stoke_cancel(g_e, q.id) != STOKE_OK) { stoke_close(g_e); return fail("cancel(J)"); }
+        }
+        Run late;
+        memset(&late, 0, sizeof late);
+        late.id = 2000; late.temperature = 2.5f; late.seed = 20260829u;
+        if (drive(&late, 1) != 0) { stoke_close(g_e); return fail("drive(J)"); }
+        if (!same(&late, &pair[0])) {
+            fprintf(stderr, "abi_sample: FAIL [J] the 300th queued sampled "
+                            "request did not reproduce [C]'s stream%s\n",
+                    same(&late, &greedy) ? " -- it IS the greedy stream: its "
+                                           "params were dropped" : "");
+            stoke_close(g_e);
+            return 1;
+        }
+        printf("abi_sample: [J] the 300th sampled submit before a step kept "
+               "its params\n");
+        g_cases++;
+    }
+
+    if (g_cases != 10) {
+        fprintf(stderr, "abi_sample: FAIL only %d of 10 cases ran\n", g_cases);
         stoke_close(g_e);
         return 1;
     }

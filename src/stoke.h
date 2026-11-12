@@ -132,7 +132,9 @@ enum {
                                      pollable, so the two differ           */
     STOKE_ERR_DUPLICATE_ID  = -5, /* an id already live was submitted again  */
     STOKE_ERR_TOO_LONG      = -6, /* prompt + max_tokens exceeds max_ctx     */
-    STOKE_ERR_NO_TEMPLATE   = -7  /* this model's vocab has no chat template  */
+    STOKE_ERR_NO_TEMPLATE   = -7, /* this model's vocab has no chat template  */
+    STOKE_ERR_OUT_OF_MEMORY = -8  /* an allocation failed outside stoke_open;
+                                     nothing was queued (appended 2026-11-12) */
 };
 
 /* Why a request stopped. Reported through `stoke_poll`'s `finish` out-param. */
@@ -227,7 +229,9 @@ typedef struct {
     float    temperature;
     uint32_t top_k;          /* 0 = no truncation by rank                    */
     float    top_p;          /* >= 1, or <= 0 (unset) = no truncation        */
-    float    repeat_penalty; /* <= 1 = none                                  */
+    /* <= 1 = none. llama.cpp's multiplicative penalty: each DISTINCT token in
+     * the last 64 positions -- the prompt included -- is penalised once. */
+    float    repeat_penalty;
 
     /* ⚠ A SEED IS A PROMISE THIS ENGINE CAN ACTUALLY KEEP, and that is not
      * automatic for a continuous batcher. The scheduler PREEMPTS a sequence

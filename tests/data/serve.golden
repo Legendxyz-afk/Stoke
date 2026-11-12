@@ -343,10 +343,10 @@ Connection: keep-alive
 [curl exit 0]
 HTTP/1.1 200 OK
 Content-Type: application/json
-Content-Length: 282
+Content-Length: 366
 Connection: keep-alive
 
-{"id":"chatcmpl-15","object":"chat.completion","created":<EPOCH>,"model":"stoke","choices":[{"index":0,"message":{"role":"assistant","content":"banana banana bananas"},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":4,"total_tokens":19}}
+{"id":"chatcmpl-15","object":"chat.completion","created":<EPOCH>,"model":"stoke","choices":[{"index":0,"message":{"role":"assistant","content":"banana bananas bananapart of a fruit, it's sweet and yellow or red in color with seeds inside that are"},"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":15,"completion_tokens":24,"total_tokens":39}}
 
 ### server log
 stoke serve: listening on 127.0.0.1:<PORT>  ctx=1024
@@ -393,6 +393,6 @@ stoke serve: POST /v1/chat/completions
 stoke serve: POST /v1/chat/completions
 stoke serve: chat id=14 prompt=15 gen=4 finish=stop
 stoke serve: POST /v1/chat/completions
-stoke serve: chat id=15 prompt=15 gen=4 finish=stop
+stoke serve: chat id=15 prompt=15 gen=24 finish=length
 stoke serve: 29 requests completed, exiting
 [server exit 0]

@@ -58,8 +58,13 @@
 
 /* ---- sampling state ----------------------------------------------------
  *
- * One slot per LIVE request. Small and fixed: the scheduler admits at most
- * max_seqs sequences, and a request that is not admitted is not sampling.
+ * One slot per LIVE sampled request, and the table GROWS. It used to be fixed
+ * at max_seqs on the reasoning that "the scheduler admits at most max_seqs
+ * sequences" -- which it does not: admission is by free KV blocks, and a
+ * WAITING request is live too. Every sampled request past the table ran GREEDY
+ * for its whole life, with no error (audit 2026-11-12, E-006; stoke serve lets
+ * 48 connections hold one each). Slots are still reclaimed by the sweep, so
+ * the table settles at the peak number of live sampled requests.
  *
  * ⚠ THE HISTORY IS INDEXED BY POSITION, NOT APPENDED. A preempted sequence
  * is REPLAYED, so an appending history would grow a second copy of the same
@@ -84,16 +89,22 @@ typedef struct {
 
 /* What stoke_submit hands to the step thread. See sample_prologue: the slot
  * table itself is touched by ONE thread, and this queue is the only place the
- * two meet. */
+ * two meet.
+ *
+ * ▶ THE PROMPT'S TAIL IS COPIED HERE, AT SUBMIT, and not read from prompt_ids
+ * when the slot is claimed. The repeat penalty's window includes the prompt
+ * (llama.cpp's server feeds every prompt token into its sampler; audit
+ * 2026-11-12, E-007), and only its last SAMPLE_PENALTY_LAST_N ids can ever be
+ * in a window. Reading the caller's buffer later would race a caller who
+ * cancels, polls the finish and frees it before the next step claims the slot;
+ * at submit the buffer is valid by the header's contract. */
 typedef struct {
     u64          req_id;
     SampleParams p;
+    u32          n_prompt;
+    u32          tail_n; /* min(n_prompt, SAMPLE_PENALTY_LAST_N) */
+    u32          tail[SAMPLE_PENALTY_LAST_N];
 } SamplePend;
-
-/* Deep enough that a caller submitting a burst before its next step does not
- * lose params; overflow degrades to greedy rather than to an error, exactly as
- * running out of slots does. 256 * 40 bytes is not worth a growable buffer. */
-#define STOKE_MAX_PENDING 256u
 
 struct stoke_engine {
     GgufFile*  gf;
@@ -110,17 +121,26 @@ struct stoke_engine {
      * documented SAFE from any thread, so it may NOT write these. */
     SampleSlot* slots;
     u32         n_slots;
-    f32*        sample_scratch; /* [n_vocab], reused: no malloc per token */
+    SampleScratch sample_scratch; /* [n_vocab] each, reused: no malloc per token */
     int         any_sampling;   /* the hook is installed only if a request
                                  * has ever asked for it, so a greedy-only
                                  * engine keeps serve_step's original path */
 
     /* ...and this is the crossing. Written by whichever thread submits, drained
      * by the step thread. One plain mutex, taken once per submit and once per
-     * step -- never per token. */
+     * step -- never per token.
+     *
+     * ▶ IT GROWS, AND IT IS DOUBLE-BUFFERED. It was a fixed 256 entries and a
+     * fuller queue DROPPED the params -- the request ran greedy (E-006). Now
+     * stoke_submit grows `pend` under the lock (and refuses the submit if it
+     * cannot), and the drain SWAPS `pend` with `pend_spare` under the lock,
+     * then reads the batch it took with the lock released: submitters only
+     * ever touch `pend`, the step thread only ever reads `pend_spare`. */
     pthread_mutex_t pend_mu;
-    SamplePend      pend[STOKE_MAX_PENDING];
-    u32             n_pend;
+    SamplePend*     pend;
+    u32             n_pend, cap_pend;
+    SamplePend*     pend_spare; /* step thread only, between swaps */
+    u32             cap_spare;
 };
 
 /* ---- errors ------------------------------------------------------------
@@ -246,20 +266,10 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
         for (u32 i = 0; i < e->n_slots; i++) {
             e->slots[i].hist = (u32*)xcalloc(ctx, sizeof(u32));
         }
-        e->sample_scratch = (f32*)xcalloc(e->n_vocab, sizeof(f32));
+        e->sample_scratch.v   = (f32*)xcalloc(e->n_vocab, sizeof(f32));
+        e->sample_scratch.idx = (u32*)xcalloc(e->n_vocab, sizeof(u32));
         pthread_mutex_init(&e->pend_mu, NULL);
 
-#ifdef STOKE_MUT_NO_SLOT_RELEASE
-        fprintf(stderr, "stoke: MUTANT src/stoke.c -- STOKE_MUT_NO_SLOT_RELEASE "
-                        "(sampling slots are never reclaimed). NEVER use this "
-                        "binary for anything but the mutation leg.\n");
-#endif
-#ifdef STOKE_MUT_STALE_HISTORY
-        fprintf(stderr, "stoke: MUTANT src/stoke.c -- STOKE_MUT_STALE_HISTORY "
-                        "(a reused slot keeps its last occupant's history). "
-                        "NEVER use this binary for anything but the mutation "
-                        "leg.\n");
-#endif
 #ifdef STOKE_MUT_WIDEN_SUBMIT_WINDOW
         fprintf(stderr, "stoke: MUTANT src/stoke.c -- STOKE_MUT_WIDEN_SUBMIT_WINDOW "
                         "(a spin between the sampling prologue and admission, so "
@@ -292,7 +302,10 @@ void stoke_close(stoke_engine* e) {
         for (u32 i = 0; i < e->n_slots; i++) free(e->slots[i].hist);
         free(e->slots);
     }
-    free(e->sample_scratch);
+    free(e->sample_scratch.v);
+    free(e->sample_scratch.idx);
+    free(e->pend);
+    free(e->pend_spare);
     pthread_mutex_destroy(&e->pend_mu);
     serve_host_close(e->host);
     kv_store_close(e->store);
@@ -397,12 +410,16 @@ static u32 stoke_sample_cb(void* ctx, u64 req_id, u32 pos, const f32* logits,
         return sample_token(&none, pos, logits, n_vocab, NULL, 0, NULL);
     }
     u32 id = sample_token(&sl->p, pos, logits, n_vocab, sl->hist, sl->n_hist,
-                          e->sample_scratch);
-    /* Recorded at its own position, so a replay of this position overwrites
-     * rather than appends -- see SampleSlot. */
-    if (sl->hist && pos < e->max_ctx) {
-        sl->hist[pos] = id;
-        if (pos + 1u > sl->n_hist) sl->n_hist = pos + 1u;
+                          &e->sample_scratch);
+    /* Recorded at ITS OWN position -- `pos` is the row whose logits chose it,
+     * so it occupies pos + 1 -- and a replay of that position overwrites
+     * rather than appends; see SampleSlot. (This was hist[pos] until the
+     * penalty learned the prompt: one convention for prompt and generated
+     * tokens, the same one model.c's CLI path uses, so the two stay
+     * byte-identical for one seed.) */
+    if (sl->hist && pos + 1u < e->max_ctx) {
+        sl->hist[pos + 1u] = id;
+        if (pos + 2u > sl->n_hist) sl->n_hist = pos + 2u;
     }
     return id;
 }
@@ -410,6 +427,21 @@ static u32 stoke_sample_cb(void* ctx, u64 req_id, u32 pos, const f32* logits,
 static void slot_release(stoke_engine* e, u64 req_id) {
     SampleSlot* sl = slot_for(e, req_id);
     if (sl) { sl->live = 0; sl->n_hist = 0; }
+}
+
+/* Doubles the slot table and returns the first new (free) slot. Step thread
+ * only. xrealloc/xcalloc fatal on exhaustion, as every other allocation on the
+ * step path does (rows_ensure in sched.c). */
+static SampleSlot* slots_grow(stoke_engine* e) {
+    u32 old = e->n_slots;
+    u32 want = old ? old * 2u : 8u;
+    e->slots = (SampleSlot*)xrealloc(e->slots, (size_t)want * sizeof(SampleSlot));
+    memset(e->slots + old, 0, (size_t)(want - old) * sizeof(SampleSlot));
+    for (u32 i = old; i < want; i++) {
+        e->slots[i].hist = (u32*)xcalloc(e->max_ctx, sizeof(u32));
+    }
+    e->n_slots = want;
+    return &e->slots[old];
 }
 
 /* ---- the step prologue, and the whole concurrency argument --------------
@@ -459,13 +491,23 @@ static void sample_drain(stoke_engine* e) {
      * against a step that runs a full forward pass, so the trade was never
      * real. Found 2026-08-30 while asking what A6 added to the M5 bars' path;
      * the rate half now measures the code with this in it. */
-    SamplePend batch[STOKE_MAX_PENDING];
-    u32        n;
+    /* The swap: the filled queue becomes this thread's to read, and the spare
+     * (already drained last time) becomes the one submitters fill. Nothing is
+     * copied and nothing is allocated under the lock. */
+    SamplePend* batch;
+    u32         n;
     pthread_mutex_lock(&e->pend_mu);
     n = e->n_pend;
     if (n) {
-        memcpy(batch, e->pend, (size_t)n * sizeof(SamplePend));
-        e->n_pend = 0;
+        batch         = e->pend;
+        u32 cap       = e->cap_pend;
+        e->pend       = e->pend_spare;
+        e->cap_pend   = e->cap_spare;
+        e->n_pend     = 0;
+        e->pend_spare = batch;
+        e->cap_spare  = cap;
+    } else {
+        batch = NULL;
     }
     pthread_mutex_unlock(&e->pend_mu);
     if (!n) return;
@@ -481,28 +523,30 @@ static void sample_drain(stoke_engine* e) {
         for (u32 i = 0; i < e->n_slots; i++) {
             if (!e->slots[i].live) { sl = &e->slots[i]; break; }
         }
-        /* No free slot: the request still runs, greedily. Refusing it would
-         * turn a resource limit into a client-visible error for something the
-         * scheduler was willing to admit. */
-        if (!sl) continue;
+        /* Every slot live: GROW rather than run this request greedily (E-006).
+         * The step thread owns the table, so reallocating it here is safe --
+         * no slot pointer is held across a drain (stoke_sample_cb looks its
+         * slot up again after calling this). */
+        if (!sl) sl = slots_grow(e);
 
         sl->live   = 1;
         sl->req_id = batch[k].req_id;
         sl->p      = batch[k].p;
-        sl->n_hist = 0;
-        /* ⚠ CLEARED, NOT JUST COUNTED DOWN. n_hist alone would leave the
-         * previous occupant's tokens visible to a request whose prompt is
-         * shorter, and the unwritten prefix below any request's first position
-         * has to read as "no token" rather than as id 0. */
-#ifndef STOKE_MUT_STALE_HISTORY
+        /* ⚠ CLEARED, NOT JUST COUNTED DOWN: the unwritten prefix below the
+         * prompt's tail has to read as "no token" rather than as id 0 or as
+         * the last occupant's tokens. (Since the window is filled from the
+         * prompt below, no window can reach an unwritten position any more;
+         * the clear is kept so the array never holds another request's ids.) */
         if (sl->hist) {
             memset(sl->hist, 0xFF, (size_t)e->max_ctx * sizeof(u32));
+            /* hist[q] is the token AT position q; the prompt fills its own
+             * positions, so the first draw already sees it (E-007). */
+            u32 base = batch[k].n_prompt - batch[k].tail_n;
+            for (u32 i = 0; i < batch[k].tail_n; i++) {
+                sl->hist[base + i] = batch[k].tail[i];
+            }
         }
-#endif
-        /* MUTANT STOKE_MUT_STALE_HISTORY: the clear above is skipped, so a slot
-         * hands its last occupant's tokens to the next request at every
-         * position the new one does not itself write. Observable ONLY across
-         * differing prompt lengths -- see abi_sample.c case [G]. */
+        sl->n_hist = batch[k].n_prompt;
 
         /* ⚠ INSTALLED LAZILY, AND ONLY EVER ONCE -- and from the step thread,
          * which is the thread that reads it. An engine that is never asked to
@@ -518,18 +562,12 @@ static void sample_drain(stoke_engine* e) {
 /* The step's prologue: SWEEP, then drain. Both halves run at a step BOUNDARY,
  * on the thread inside stoke_step, and the order is load-bearing -- sweeping
  * first means a request that finished last step has already returned its slot
- * by the time this step's new requests look for a free one. The other order
- * makes a burst of short requests run greedily and looks like a capacity limit
- * rather than an ordering mistake. */
+ * by the time this step's new requests look for a free one, so the table only
+ * grows when that many sampled requests really are live at once. */
 static void sample_prologue(stoke_engine* e) {
     if (!e->slots) return;
 
     for (u32 i = 0; i < e->n_slots; i++) {
-#ifdef STOKE_MUT_NO_SLOT_RELEASE
-        /* MUTANT: slots are never reclaimed. Every sampled request past the
-         * n_slots'th then runs greedy -- fluent text, no error. */
-        break;
-#endif
         if (e->slots[i].live && !sched_is_live(e->sched, e->slots[i].req_id)) {
             slot_release(e, e->slots[i].req_id);
         }
@@ -587,25 +625,54 @@ stoke_status stoke_submit(stoke_engine* e, const stoke_request* req) {
     sr.n_prompt   = req->n_prompt;
     sr.max_tokens = req->max_tokens;
     sr.eos_id     = req->eos_id;
-    if (!sched_submit(e->sched, &sr)) {
-        return fail(STOKE_ERR_DUPLICATE_ID,
-                    "stoke_submit: an id already live was submitted again");
+
+    /* ▶ ROOM FOR THE PARAMS IS MADE BEFORE THE SCHEDULER SEES THE REQUEST, and
+     * the lock is held across sched_submit, so a sampled request is queued only
+     * if its params are -- it can never run without them (audit 2026-11-12,
+     * E-006: a full 256-entry queue used to drop them and the request ran
+     * greedy). Lock order is pend_mu, then the scheduler's; nothing takes them
+     * the other way round, because the step thread drains pend_mu only while
+     * the scheduler's lock is released. */
+    if (wants_sampling) {
+        pthread_mutex_lock(&e->pend_mu);
+        if (e->n_pend == e->cap_pend) {
+            u32         want  = e->cap_pend ? e->cap_pend * 2u : 16u;
+            SamplePend* grown = (SamplePend*)realloc(e->pend,
+                                                     (size_t)want * sizeof(SamplePend));
+            if (!grown) {
+                pthread_mutex_unlock(&e->pend_mu);
+                return fail(STOKE_ERR_OUT_OF_MEMORY,
+                            "stoke_submit: out of memory queueing the sampling "
+                            "parameters");
+            }
+            e->pend     = grown;
+            e->cap_pend = want;
+        }
     }
+
+    bool accepted = sched_submit(e->sched, &sr);
 
     /* ▶ QUEUED ONLY AFTER THE SCHEDULER ACCEPTED IT, so a rejected submit
      * leaves nothing behind to be matched by a later request that happens to
      * reuse the id. The slot itself is claimed by the step thread -- see
      * sample_prologue for why this function must not touch the table. */
     if (wants_sampling) {
-        pthread_mutex_lock(&e->pend_mu);
-        if (e->n_pend < STOKE_MAX_PENDING) {
-            e->pend[e->n_pend].req_id = req->id;
-            e->pend[e->n_pend].p      = sp;
+        if (accepted) {
+            SamplePend* pd = &e->pend[e->n_pend];
+            pd->req_id   = req->id;
+            pd->p        = sp;
+            pd->n_prompt = req->n_prompt;
+            pd->tail_n   = req->n_prompt < SAMPLE_PENALTY_LAST_N
+                               ? req->n_prompt : SAMPLE_PENALTY_LAST_N;
+            memcpy(pd->tail, req->prompt_ids + (req->n_prompt - pd->tail_n),
+                   (size_t)pd->tail_n * sizeof(u32));
             e->n_pend++;
         }
-        /* Queue full: the request still runs, greedily -- the same degradation
-         * as running out of slots, and for the same reason. */
         pthread_mutex_unlock(&e->pend_mu);
+    }
+    if (!accepted) {
+        return fail(STOKE_ERR_DUPLICATE_ID,
+                    "stoke_submit: an id already live was submitted again");
     }
     return STOKE_OK;
 }
