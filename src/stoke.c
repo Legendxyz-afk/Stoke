@@ -664,25 +664,56 @@ stoke_status stoke_cancel(stoke_engine* e, uint64_t id) {
 
 /* ---- text -------------------------------------------------------------- */
 
+/* ▶ Audit 2026-11-12, E-018: both of these used to END THE HOST PROCESS on
+ * ordinary misuse. tok_encode/tok_decode called fatal() the moment `cap` ran
+ * out (and tok_decode on an out-of-range id), and no trap is armed outside
+ * stoke_open, so fatal() was exit(1) -- while stoke.h promised a count that may
+ * exceed cap and an enumerated error for misuse. The layer below now counts
+ * past `cap` without writing; this one turns a caller's bad id and bad length
+ * into STOKE_ERR_INVALID_ARG, and a NULL buffer with cap 0 into a size query. */
 int32_t stoke_tokenize(const stoke_engine* e, const char* text, int64_t len,
                        int32_t add_special, uint32_t* out, int32_t cap) {
-    if (!e || !text || !out) {
+    if (!e || !text) {
         return fail(STOKE_ERR_INVALID_ARG,
-                    "stoke_tokenize: engine, text and out must be non-NULL");
+                    "stoke_tokenize: engine and text must be non-NULL");
     }
     if (cap < 0) return fail(STOKE_ERR_INVALID_ARG, "stoke_tokenize: cap must be >= 0");
-    u64 n = (len < 0) ? (u64)strlen(text) : (u64)len;
+    if (cap > 0 && !out) {
+        return fail(STOKE_ERR_INVALID_ARG,
+                    "stoke_tokenize: out must be non-NULL when cap > 0 (pass "
+                    "NULL with cap 0 to ask for the count)");
+    }
+    if (len < -1) {
+        return fail(STOKE_ERR_INVALID_ARG,
+                    "stoke_tokenize: len must be a byte count, or -1 for a "
+                    "NUL-terminated string");
+    }
+    u64 n = (len == -1) ? (u64)strlen(text) : (u64)len;
+    /* tok.h's bound: at most 3 ids per byte, plus BOS. Past this the count
+     * could not be returned as an int32_t, and a truncated count would read
+     * as "it fit". */
+    if (n > ((u64)INT32_MAX - 1u) / 3u) {
+        return fail(STOKE_ERR_TOO_LONG,
+                    "stoke_tokenize: text is too long -- its id count could "
+                    "exceed INT32_MAX");
+    }
     return (int32_t)tok_encode(e->tok, text, n, out, (u32)cap,
                                add_special ? true : false);
 }
 
 int32_t stoke_detokenize(const stoke_engine* e, uint32_t id, char* buf,
                          int32_t cap) {
-    if (!e || !buf) {
-        return fail(STOKE_ERR_INVALID_ARG,
-                    "stoke_detokenize: engine and buf must be non-NULL");
-    }
+    if (!e) return fail(STOKE_ERR_INVALID_ARG, "stoke_detokenize: engine is NULL");
     if (cap < 0) return fail(STOKE_ERR_INVALID_ARG, "stoke_detokenize: cap must be >= 0");
+    if (cap > 0 && !buf) {
+        return fail(STOKE_ERR_INVALID_ARG,
+                    "stoke_detokenize: buf must be non-NULL when cap > 0 (pass "
+                    "NULL with cap 0 to ask for the count)");
+    }
+    if (id >= tok_vocab_size(e->tok)) {
+        return fail(STOKE_ERR_INVALID_ARG,
+                    "stoke_detokenize: id is outside the vocabulary");
+    }
     return (int32_t)tok_decode(e->tok, id, buf, (u32)cap);
 }
 

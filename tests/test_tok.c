@@ -104,13 +104,6 @@ static int tok_test_child_main(int argc, char** argv) {
         Tok*      t = tok_from_gguf(f);
         tok_free(t);
         gguf_close(f);
-    } else if (strcmp(s, "encode_special_cap_exceeded") == 0) {
-        Tok* t = open_tiny_tok();
-        u32  ids[4];
-        /* "<|im_start|>" alone matches whole (12 bytes -> 1 id); cap=0
-           leaves no room even for that one id. */
-        (void)tok_encode_special(t, "<|im_start|>", 12, ids, 0, false);
-        tok_free(t);
     } else if (strcmp(s, "chatml_cap_exceeded") == 0) {
         Tok*     t = open_tiny_tok();
         u32      ids[1];
@@ -157,33 +150,6 @@ static int tok_test_child_main(int argc, char** argv) {
         (void)tok_apply_chatml(t, msgs, 1, ids, 32); /* must fatal: this
                                                          model has no
                                                          <|im_start|> */
-        tok_free(t);
-    } else if (strcmp(s, "decode_cap_overflow") == 0) {
-        Tok* t = open_tiny_tok();
-        char buf[3]; /* id 264 (" world") decodes to 6 bytes -- too small */
-        (void)tok_decode(t, 264, buf, sizeof buf);
-        tok_free(t);
-    } else if (strcmp(s, "encode_cap_zero_with_bos") == 0) {
-        Tok* t = open_tiny_tok();
-        u32  ids[4];
-        (void)tok_encode(t, "hello", 5, ids, 0, /*add_special=*/true);
-        tok_free(t);
-    } else if (strcmp(s, "encode_special_cap_zero_with_bos") == 0) {
-        /* Sibling of encode_cap_zero_with_bos, but through
-           tok_encode_special -- pins that encode_entry's `fn` argument is
-           threaded correctly per public wrapper (the fatal message must
-           name "tok_encode_special", not "tok_encode"; see the msg_substr
-           in encode_special_cap_zero_with_bos_fatals below), which a
-           careless refactor could easily get backwards without any test
-           noticing. */
-        Tok* t = open_tiny_tok();
-        u32  ids[4];
-        (void)tok_encode_special(t, "hello", 5, ids, 0, /*add_special=*/true);
-        tok_free(t);
-    } else if (strcmp(s, "encode_cap_too_small_for_content") == 0) {
-        Tok* t = open_tiny_tok();
-        u32  ids[4];
-        (void)tok_encode(t, "xz", 2, ids, 1, false); /* 2 unmerged tokens, cap=1 */
         tok_free(t);
     } else {
         fprintf(stderr, "test_tok child: unknown scenario '%s'\n", s);
@@ -578,16 +544,14 @@ TEST(no_bos_id_key_loads_when_add_bos_is_false) {
 /* Same as the test above but through tok_encode_special: before the
  * encode_entry refactor, tok_encode and tok_encode_special were
  * near-verbatim copies of this exact BOS-prepend logic, and every test
- * that exercised the BOS path (this one and encode_cap_zero_with_bos_fatals
- * below) happened to go through tok_encode only -- so
- * tok_encode_special's own copy of the BOS branch had no test coverage at
- * all. Now that both wrappers share one encode_entry body, this test
- * exercises the identical code the first one does, but it still matters
- * to keep both: it also pins that `add_special` and `match_control` are
- * independent (BOS still prepends when match_control=true), and that
- * encode_entry threads the right `fn` name through (see the sibling
- * negative test below, which checks the cap-exceeded message names
- * "tok_encode_special", not "tok_encode"). */
+ * that exercised the BOS path (this one, and a cap-zero test below that has
+ * since become encode_with_bos_at_cap_zero_counts_and_writes_nothing) happened
+ * to go through tok_encode only -- so tok_encode_special's own copy of the BOS
+ * branch had no test coverage at all. Now that both wrappers share one
+ * encode_entry body, this test exercises the identical code the first one
+ * does, but it still matters to keep both: it also pins that `add_special` and
+ * `match_control` are independent (BOS still prepends when
+ * match_control=true). */
 TEST(add_special_prepends_bos_through_tok_encode_special_too) {
     Tok* t = open_tiny_tok(); /* fixture sets add_bos_token=true */
 
@@ -1069,18 +1033,110 @@ TEST(add_bos_without_bos_id_fatals) {
 TEST(decode_id_out_of_range_fatals) {
     assert_scenario_fatals("decode_id_out_of_range", "out of range");
 }
-TEST(decode_cap_overflow_fatals) {
-    assert_scenario_fatals("decode_cap_overflow", "exceeded");
+/* ===========================================================================
+ * The caller-owns-with-a-cap contract (audit 2026-11-12, E-018).
+ *
+ * stoke.h promises stoke_tokenize / stoke_detokenize "return the count they
+ * WOULD have written; a return greater than cap means size a buffer this big
+ * and call again, and is not an error". Both pass straight through to the two
+ * functions below, which used to call fatal() -- exit(1), no trap armed -- the
+ * moment `cap` ran out. Five tests here used to PIN that exit; they now pin the
+ * documented contract instead: past `cap` nothing is written and the count
+ * keeps going. A sentinel past `cap` is what proves "nothing is written".
+ * ===========================================================================
+ */
+#define TOK_SENTINEL 0xDEADBEEFu
+
+TEST(encode_counts_past_cap_and_writes_only_cap) {
+    Tok* t = open_tiny_tok();
+    u32  full[8];
+    u32  n_full = tok_encode(t, "xz", 2, full, 8, false); /* 2 unmerged ids */
+    ASSERT_EQ_U32(n_full, 2u);
+    u32 ids[4] = {TOK_SENTINEL, TOK_SENTINEL, TOK_SENTINEL, TOK_SENTINEL};
+    ASSERT_EQ_U32(tok_encode(t, "xz", 2, ids, 1, false), n_full);
+    ASSERT_EQ_U32(ids[0], full[0]);
+    ASSERT_EQ_U32(ids[1], TOK_SENTINEL);
+    tok_free(t);
 }
-TEST(encode_cap_zero_with_bos_fatals) {
-    assert_scenario_fatals("encode_cap_zero_with_bos", "tok_encode -- cap");
+
+/* The BOS write is the first one either public wrapper makes, so a cap of 0
+ * reaches it before any content -- through BOTH wrappers, which is what the two
+ * fatal tests this replaces pinned between them. */
+TEST(encode_with_bos_at_cap_zero_counts_and_writes_nothing) {
+    Tok* t = open_tiny_tok();
+    u32  full[16];
+    u32  n_full = tok_encode(t, "hello", 5, full, 16, /*add_special=*/true);
+    ASSERT_TRUE(n_full >= 2u); /* BOS + at least one id for "hello" */
+    u32 ids[2] = {TOK_SENTINEL, TOK_SENTINEL};
+    ASSERT_EQ_U32(tok_encode(t, "hello", 5, ids, 0, true), n_full);
+    ASSERT_EQ_U32(ids[0], TOK_SENTINEL);
+    ASSERT_EQ_U32(tok_encode_special(t, "hello", 5, ids, 0, true), n_full);
+    ASSERT_EQ_U32(ids[0], TOK_SENTINEL);
+    /* A pure size query: no buffer at all. */
+    ASSERT_EQ_U32(tok_encode(t, "hello", 5, NULL, 0, true), n_full);
+    tok_free(t);
 }
-TEST(encode_special_cap_zero_with_bos_fatals) {
-    assert_scenario_fatals("encode_special_cap_zero_with_bos",
-                            "tok_encode_special -- cap");
+
+/* A matched special is emitted by encode_partitioned, not by the BPE loop --
+ * a third write site, counted the same way. */
+TEST(encode_special_counts_a_matched_special_past_cap) {
+    Tok* t = open_tiny_tok();
+    u32  ids[2] = {TOK_SENTINEL, TOK_SENTINEL};
+    ASSERT_EQ_U32(tok_encode_special(t, "<|im_start|>", 12, ids, 0, false), 1u);
+    ASSERT_EQ_U32(ids[0], TOK_SENTINEL);
+    tok_free(t);
 }
-TEST(encode_cap_too_small_for_content_fatals) {
-    assert_scenario_fatals("encode_cap_too_small_for_content", "exceeded");
+
+TEST(decode_counts_past_cap_and_writes_only_cap) {
+    Tok* t = open_tiny_tok();
+    char buf[8];
+    memset(buf, 'Z', sizeof buf);
+    ASSERT_EQ_U32(tok_decode(t, 264, buf, 3), 6u); /* " world" is 6 bytes */
+    ASSERT_TRUE(memcmp(buf, " wo", 3) == 0);
+    ASSERT_TRUE(buf[3] == 'Z');
+    ASSERT_EQ_U32(tok_decode(t, 264, NULL, 0), 6u); /* a pure size query */
+    tok_free(t);
+}
+
+/* ---- vocab strings outside the GPT-2 byte map ----------------------------
+ * tests/data/make_tok_raw_fixture.py documents the three tokens. Each used to
+ * reach tok_decode's "not a valid GPT-2 byte-remap codepoint" fatal, which no
+ * load-time check guarded: it fired when a model first GENERATED the token.
+ * The expected bytes are written as numbers, not string escapes. */
+static Tok* open_raw_pieces_tok(void) {
+    GgufFile* f = gguf_open(FIXTURE("tiny_tok_raw_pieces.gguf"));
+    Tok*      t = tok_from_gguf(f);
+    gguf_close(f);
+    return t;
+}
+
+static void assert_decodes_to(Tok* t, u32 id, const unsigned char* want,
+                              u32 want_n) {
+    char buf[32];
+    u32  n = tok_decode(t, id, buf, (u32)sizeof buf);
+    ASSERT_EQ_U32(n, want_n);
+    if (n == want_n) ASSERT_TRUE(memcmp(buf, want, want_n) == 0);
+}
+
+TEST(decode_of_a_special_holding_a_space_is_its_own_bytes) {
+    Tok*                t      = open_raw_pieces_tok();
+    const unsigned char want[] = {0x3C, 0x7C, 0x61, 0x20, 0x62, 0x7C, 0x3E};
+    assert_decodes_to(t, 271, want, (u32)sizeof want); /* "<|a b|>" */
+    tok_free(t);
+}
+
+TEST(decode_of_a_special_holding_cjk_is_its_own_bytes) {
+    Tok*                t      = open_raw_pieces_tok();
+    const unsigned char want[] = {0x3C, 0xE4, 0xB8, 0xAD, 0x3E};
+    assert_decodes_to(t, 272, want, (u32)sizeof want); /* "<" U+4E2D ">" */
+    tok_free(t);
+}
+
+TEST(decode_of_a_normal_token_outside_the_byte_map_is_its_utf8) {
+    Tok*                t      = open_raw_pieces_tok();
+    const unsigned char want[] = {0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87};
+    assert_decodes_to(t, 273, want, (u32)sizeof want); /* U+4E2D U+6587 */
+    tok_free(t);
 }
 
 /* ===========================================================================
@@ -1097,9 +1153,6 @@ TEST(bad_token_type_len_fatals) {
 }
 TEST(bad_token_type_value_fatals) {
     assert_scenario_fatals("bad_token_type_value", "range");
-}
-TEST(encode_special_cap_exceeded_fatals) {
-    assert_scenario_fatals("encode_special_cap_exceeded", "cap");
 }
 TEST(chatml_cap_exceeded_fatals) {
     assert_scenario_fatals("chatml_cap_exceeded", "cap");

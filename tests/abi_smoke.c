@@ -83,6 +83,65 @@ int main(int argc, char** argv) {
     }
     printf("abi_smoke: tokenized %d ids\n", (int)n);
 
+    /* ---- 3b. the caller-owns-with-a-cap contract, AT ITS EDGES ----
+     * Audit 2026-11-12, E-018. Every call below used to END THIS PROCESS: a
+     * too-small cap and an out-of-range id went straight to tok.c's fatal(),
+     * which is exit(1) when no trap is armed -- and no trap is armed outside
+     * stoke_open. stoke.h promises the opposite: a count that may exceed cap
+     * ("size a buffer this big and call again"), and an enumerated error for
+     * misuse. Everything up to here passed buffers big enough, which is why
+     * the branches for "needs more than the buffer" above never ran. */
+    {
+        uint32_t small[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+        int32_t  ns       = stoke_tokenize(e, PROMPT, -1, 0, small, 1);
+        if (ns != n || small[0] != ids[0] || small[1] != 0xFFFFFFFFu) {
+            fprintf(stderr, "abi_smoke: FAIL tokenize at cap 1 returned %d "
+                            "(want %d) or wrote past cap\n", (int)ns, (int)n);
+            stoke_close(e);
+            return 1;
+        }
+        if (stoke_tokenize(e, PROMPT, -1, 0, NULL, 0) != n) {
+            fprintf(stderr, "abi_smoke: FAIL a size query (out NULL, cap 0) "
+                            "did not return the count\n");
+            stoke_close(e);
+            return 1;
+        }
+        if (stoke_tokenize(e, PROMPT, -2, 0, small, 2) != STOKE_ERR_INVALID_ARG) {
+            fprintf(stderr, "abi_smoke: FAIL len -2 was accepted; only -1 "
+                            "means NUL-terminated\n");
+            stoke_close(e);
+            return 1;
+        }
+
+        char    whole[64];
+        int32_t wl = stoke_detokenize(e, ids[1], whole, (int32_t)sizeof whole);
+        char    part[3] = {'Z', 'Z', 'Z'};
+        int32_t pl      = stoke_detokenize(e, ids[1], part, 2);
+        if (wl <= 2 || pl != wl || memcmp(part, whole, 2) != 0 || part[2] != 'Z') {
+            fprintf(stderr, "abi_smoke: FAIL detokenize at cap 2 returned %d "
+                            "(want %d) or wrote past cap\n", (int)pl, (int)wl);
+            stoke_close(e);
+            return 1;
+        }
+        if (stoke_detokenize(e, ids[1], NULL, 0) != wl) {
+            fprintf(stderr, "abi_smoke: FAIL a detokenize size query did not "
+                            "return the count\n");
+            stoke_close(e);
+            return 1;
+        }
+        int32_t bad = stoke_detokenize(e, stoke_n_vocab(e) + 5u, whole,
+                                       (int32_t)sizeof whole);
+        if (bad != STOKE_ERR_INVALID_ARG) {
+            fprintf(stderr, "abi_smoke: FAIL an out-of-range id returned %d, "
+                            "not STOKE_ERR_INVALID_ARG\n", (int)bad);
+            stoke_close(e);
+            return 1;
+        }
+        printf("abi_smoke: caps  tokenize %d past cap 1, detokenize %d past "
+               "cap 2, bad id -> INVALID_ARG (%s)\n",
+               (int)ns, (int)pl, stoke_last_error());
+    }
+
     /* ---- 4. submit ----
      * `ids` is BORROWED by the engine and outlives the request because it is a
      * stack array in this frame that does not return until after the finish.

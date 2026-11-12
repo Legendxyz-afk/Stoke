@@ -589,15 +589,41 @@ static int consume_tokens(Server* sv, Conn* c, const uint32_t* ids, int32_t n,
     for (int32_t i = 0; i < n && !c->stopped; i++) {
         if (ids[i] == sv->eos_id) continue;
 
-        char    piece[512];
-        int32_t m = stoke_detokenize(sv->e, ids[i], piece, (int32_t)sizeof piece);
-        if (m <= 0 || (size_t)m > sizeof piece) continue;
+        /* ▶ A PIECE LONGER THAN THE STACK WINDOW IS DECODED AGAIN INTO THE
+         * HEAP, NOT DROPPED. stoke_detokenize returns the count it would have
+         * written (audit 2026-11-12, E-018); this used to `continue` past any
+         * piece over 512 bytes -- silently losing that token's text -- and
+         * before E-018 the call itself ended the process. No vocabulary this
+         * engine ships with has such a token; the path exists so that one
+         * that does costs an allocation, not an answer. */
+        char    piece_stack[512];
+        char*   piece = piece_stack;
+        int32_t m     = stoke_detokenize(sv->e, ids[i], piece_stack,
+                                         (int32_t)sizeof piece_stack);
+        if (m <= 0) continue;
+        if ((size_t)m > sizeof piece_stack) {
+            piece = (char*)malloc((size_t)m);
+            if (!piece) {
+                conn_close(sv, c);
+                return 0;
+            }
+            (void)stoke_detokenize(sv->e, ids[i], piece, m);
+        }
 
-        char   whole[sizeof c->pend + sizeof piece];
-        size_t len = c->pend_len;
+        char   whole_stack[sizeof c->pend + sizeof piece_stack];
+        char*  whole = whole_stack;
+        size_t len   = c->pend_len + (size_t)m;
+        if (len > sizeof whole_stack) {
+            whole = (char*)malloc(len);
+            if (!whole) {
+                if (piece != piece_stack) free(piece);
+                conn_close(sv, c);
+                return 0;
+            }
+        }
         memcpy(whole, c->pend, c->pend_len);
-        memcpy(whole + len, piece, (size_t)m);
-        len += (size_t)m;
+        memcpy(whole + c->pend_len, piece, (size_t)m);
+        if (piece != piece_stack) free(piece);
 
         size_t cut  = json_utf8_complete_prefix(whole, len);
         size_t tail = len - cut;
@@ -607,13 +633,17 @@ static int consume_tokens(Server* sv, Conn* c, const uint32_t* ids, int32_t n,
         }
         memcpy(c->pend, whole + cut, tail);
         c->pend_len = tail;
-        if (cut == 0) continue; /* the character has not finished arriving */
+        if (cut == 0) { /* the character has not finished arriving */
+            if (whole != whole_stack) free(whole);
+            continue;
+        }
 
         /* The search starts `hold` bytes before what just arrived, because a
          * match may begin in text that is already here and end in text that is
          * not -- which is exactly the case a per-token check cannot see. */
         size_t before = c->text.len;
         buf_add(&c->text, whole, cut);
+        if (whole != whole_stack) free(whole);
         if (c->text.oom) {
             conn_close(sv, c);
             return 0;

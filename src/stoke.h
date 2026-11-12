@@ -299,13 +299,18 @@ stoke_status stoke_cancel(stoke_engine* e, uint64_t id);
 
 /* Encodes UTF-8 `text` (`len` bytes; pass -1 for NUL-terminated) into ids.
  * `add_special` non-zero prepends BOS if the tokenizer defines one.
- * Returns the id count, which may exceed `cap` -- see the caller-owns rule. */
+ * Returns the id count, which may exceed `cap` -- see the caller-owns rule:
+ * nothing is written past `cap`, and `out` may be NULL when `cap` is 0, which
+ * asks for the count alone. A `len` below -1 is STOKE_ERR_INVALID_ARG; text
+ * long enough that its count could exceed INT32_MAX is STOKE_ERR_TOO_LONG. */
 int32_t stoke_tokenize(const stoke_engine* e, const char* text, int64_t len,
                        int32_t add_special, uint32_t* out, int32_t cap);
 
 /* Writes the UTF-8 bytes for ONE id into `buf`. Returns the byte count, which
- * may exceed `cap`. Not NUL-terminated -- a token may legitimately contain any
- * byte, so the length is the only reliable delimiter. */
+ * may exceed `cap`; nothing is written past `cap`, and `buf` may be NULL when
+ * `cap` is 0. An id outside the vocabulary is STOKE_ERR_INVALID_ARG. Not
+ * NUL-terminated -- a token may legitimately contain any byte, so the length
+ * is the only reliable delimiter. */
 int32_t stoke_detokenize(const stoke_engine* e, uint32_t id, char* buf,
                          int32_t cap);
 

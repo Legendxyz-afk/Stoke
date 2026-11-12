@@ -197,6 +197,43 @@ static void cmd_info(const char* path) {
 }
 
 /* ===========================================================================
+ * Tokenizer buffers, CHECKED (audit 2026-11-12, E-018)
+ * ===========================================================================
+ * tok_encode / tok_decode no longer fatal() when `cap` runs out: past it they
+ * COUNT AND DO NOT WRITE, which is the contract stoke.h promised library
+ * callers. Every buffer in this file was sized to a bound and leaned on the
+ * old fatal as its overflow guard -- and two shapes would turn the new
+ * contract into an out-of-bounds access:
+ *   - reading ids[0..n) after an encode, when n exceeds the buffer;
+ *   - `w += tok_decode(..., cap - w)` in a loop, where one count past the cap
+ *     makes `cap - w` wrap and the NEXT call write past the buffer. The decode
+ *     buffers here were sized at 256 bytes per token, an estimate rather than
+ *     a bound.
+ * A CLI may die on its own internal error, so an encode past its bound is a
+ * fatal() here; decoded text simply grows its buffer. */
+static u32 encoded_or_die(u32 n, u32 cap, const char* who) {
+    if (n > cap) {
+        fatal("%s: the tokenizer produced %u ids for a buffer sized to its "
+              "bound of %u -- an internal error",
+              who, n, cap);
+    }
+    return n;
+}
+
+/* Appends id's text to *buf (capacity *cap, *w bytes used), growing it. */
+static void decode_append(const Tok* t, u32 id, char** buf, u64* cap, u64* w) {
+    u32 m = tok_decode(t, id, NULL, 0); /* a size query: writes nothing */
+    if (*w + m > *cap) {
+        u64 want = *cap ? *cap * 2u : 256u;
+        while (want < *w + m) want *= 2u;
+        *buf = (char*)xrealloc(*buf, (size_t)want);
+        *cap = want;
+    }
+    (void)tok_decode(t, id, *buf + *w, m);
+    *w += m;
+}
+
+/* ===========================================================================
  * `stoke tokenize` (`--special` added alongside the special-token parse
  * path): opens the GGUF, builds a Tok, reads the whole input file as raw
  * bytes, encodes it (add_special=false -- no BOS), and prints the ids as a
@@ -327,6 +364,7 @@ static void cmd_tokenize(const char* model_path, const char* text_path,
                 ? tok_encode_special(t, buf, len, ids, cap, /*add_special=*/false)
                 : tok_encode(t, buf, len, ids, cap, /*add_special=*/false);
     }
+    encoded_or_die(n, cap, "stoke tokenize");
 
     printf("[");
     for (u32 i = 0; i < n; i++) {
@@ -363,9 +401,8 @@ static void cmd_tokenize_roundtrip(const char* model_path,
                         &t, &buf, &len, &cap);
     if (cap == 0) cap = 1;
     u32*  ids = (u32*)xcalloc(cap, sizeof(u32));
-    char* out = (char*)xcalloc(cap, 4); /* generous: decode's total output
-        for one line can't exceed that line's own canonical byte count,
-        itself <= 3x the line's raw length <= 3x len */
+    u64   out_cap = (u64)cap * 4u; /* decode_append grows it if ever short */
+    char* out = (char*)xcalloc((size_t)out_cap, 1);
 
     u64 line_no = 0, n_match = 0, n_mismatch = 0;
     u64 line_start = 0;
@@ -373,11 +410,11 @@ static void cmd_tokenize_roundtrip(const char* model_path,
         if (i == len || buf[i] == '\n') {
             u64 line_len = i - line_start;
             line_no++;
-            u32 n = tok_encode(t, buf + line_start, line_len, ids, cap, false);
-            u32 w = 0;
-            for (u32 k = 0; k < n; k++) {
-                w += tok_decode(t, ids[k], out + w, (u32)((u64)cap * 4 - w));
-            }
+            u32 n = encoded_or_die(
+                tok_encode(t, buf + line_start, line_len, ids, cap, false), cap,
+                "stoke tokenize --roundtrip");
+            u64 w = 0;
+            for (u32 k = 0; k < n; k++) decode_append(t, ids[k], &out, &out_cap, &w);
             bool ok = (w == line_len) &&
                       (line_len == 0 ||
                        memcmp(out, buf + line_start, line_len) == 0);
@@ -387,9 +424,9 @@ static void cmd_tokenize_roundtrip(const char* model_path,
                 n_mismatch++;
                 fprintf(stderr,
                         "roundtrip: line %llu MISMATCH (original %llu "
-                        "bytes, decoded %u bytes)\n",
+                        "bytes, decoded %llu bytes)\n",
                         (unsigned long long)line_no,
-                        (unsigned long long)line_len, w);
+                        (unsigned long long)line_len, (unsigned long long)w);
             }
             line_start = i + 1;
         }
@@ -615,6 +652,7 @@ static void cmd_run(int argc, char** argv) {
         msg.content_len = text_len;
         n_prompt = tok_apply_chat(tok, &msg, 1, prompt_ids, cap);
     }
+    encoded_or_die(n_prompt, cap, "stoke run");
     if (n_prompt == 0) {
         fatal("stoke run: prompt tokenized to zero ids");
     }
@@ -688,13 +726,13 @@ static void cmd_run(int argc, char** argv) {
     }
     printf("---\n");
 
-    u32   decode_cap = count * 256u + 16u;
-    char* decoded = (char*)xcalloc(decode_cap, 1);
-    u32   w = 0;
+    u64   decode_cap = (u64)count * 256u + 16u;
+    char* decoded = (char*)xcalloc((size_t)decode_cap, 1);
+    u64   w = 0;
     for (u32 i = 0; i < count; i++) {
-        w += tok_decode(tok, out_ids[i], decoded + w, decode_cap - w);
+        decode_append(tok, out_ids[i], &decoded, &decode_cap, &w);
     }
-    fwrite(decoded, 1, w, stdout);
+    fwrite(decoded, 1, (size_t)w, stdout);
     printf("\n");
     free(decoded);
 
@@ -928,6 +966,7 @@ static void cmd_bench_serve(int argc, char** argv) {
             msg.content_len = text_len;
             n_ids[p] = tok_apply_chat(tok, &msg, 1, ids[p], cap);
         }
+        encoded_or_die(n_ids[p], cap, "stoke bench --serve");
         if (n_ids[p] == 0)
             fatal("stoke bench --serve: prompt %u tokenized to zero ids", p);
         if (n_ids[p] > longest) longest = n_ids[p];
@@ -1233,12 +1272,12 @@ static void cmd_bench_serve(int argc, char** argv) {
             fprintf(fh, "== seq %u ==\n", i);
             for (u32 k = 0; k < got[i]; k++) fprintf(fh, "%u\n", row[k]);
             fprintf(fh, "---\n");
-            u32   dcap = got[i] * 256u + 16u;
-            char* dec = (char*)xcalloc(dcap, 1);
-            u32   w = 0;
+            u64   dcap = (u64)got[i] * 256u + 16u;
+            char* dec = (char*)xcalloc((size_t)dcap, 1);
+            u64   w = 0;
             for (u32 k = 0; k < got[i]; k++)
-                w += tok_decode(tok, row[k], dec + w, dcap - w);
-            fwrite(dec, 1, w, fh);
+                decode_append(tok, row[k], &dec, &dcap, &w);
+            fwrite(dec, 1, (size_t)w, fh);
             fprintf(fh, "\n");
             free(dec);
         }
@@ -1383,6 +1422,7 @@ static void cmd_batch(int argc, char** argv) {
             msg.content_len = text_len;
             n_ids[p] = tok_apply_chat(tok, &msg, 1, ids[p], cap);
         }
+        encoded_or_die(n_ids[p], cap, "stoke batch");
         if (n_ids[p] == 0) {
             fatal("stoke batch: prompt %u tokenized to zero ids", p);
         }
@@ -1480,13 +1520,13 @@ static void cmd_batch(int argc, char** argv) {
         for (u32 i = 0; i < bs[s].n_out; i++) printf("%u\n", bs[s].out_ids[i]);
         printf("---\n");
 
-        u32   decode_cap = bs[s].n_out * 256u + 16u;
-        char* decoded = (char*)xcalloc(decode_cap, 1);
-        u32   w = 0;
+        u64   decode_cap = (u64)bs[s].n_out * 256u + 16u;
+        char* decoded = (char*)xcalloc((size_t)decode_cap, 1);
+        u64   w = 0;
         for (u32 i = 0; i < bs[s].n_out; i++) {
-            w += tok_decode(tok, bs[s].out_ids[i], decoded + w, decode_cap - w);
+            decode_append(tok, bs[s].out_ids[i], &decoded, &decode_cap, &w);
         }
-        fwrite(decoded, 1, w, stdout);
+        fwrite(decoded, 1, (size_t)w, stdout);
         printf("\n");
         free(decoded);
     }

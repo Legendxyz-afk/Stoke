@@ -74,10 +74,12 @@ void tok_free(Tok* t);
  * input never expands). On top of that, add_special may prepend one more
  * BOS id (see below), so cap >= 3*len + 1 is always sufficient; cap >=
  * 3*len covers add_special=false, and cap >= len is enough for any
- * add_special=false input that's entirely well-formed UTF-8. Fatal if
- * `cap` is exceeded anyway (defensive; every attacker-influenced size in
- * this codebase is bounds-checked, not just documented as the caller's
- * responsibility).
+ * add_special=false input that's entirely well-formed UTF-8. Past `cap`
+ * ids are COUNTED AND NOT WRITTEN, so the return is the full count and a
+ * return above `cap` means "size a buffer this big and call again" --
+ * the contract stoke.h states for stoke_tokenize. `ids` may be NULL when
+ * `cap` is 0 (a pure size query). This used to fatal() on an exceeded cap,
+ * which a library caller reached as exit(1) (audit 2026-11-12, E-018).
  *
  * add_special: when true, prepends BOS iff the model's
  * tokenizer.ggml.add_bos_token is true. ⚠ That key is OPTIONAL, and its
@@ -149,8 +151,15 @@ u32 tok_apply_chatml(const Tok* t, const StokeMsg* msgs, u32 n, u32* ids,
 
 /* Decodes ONE token id to raw UTF-8 bytes into `buf` (a token piece may be
  * a partial UTF-8 sequence -- BPE tokens don't have to land on codepoint
- * boundaries) and returns the byte count written. Fatal if `id` is out of
- * vocab range, or if the decoded byte count would exceed `cap`.
+ * boundaries) and returns the byte count. Past `cap` bytes are COUNTED AND
+ * NOT WRITTEN, the same rule as tok_encode; `buf` may be NULL when `cap` is
+ * 0. Fatal only if `id` is out of vocab range, which is an internal
+ * invariant: the public stoke_detokenize checks the range first.
+ *
+ * A CONTROL or USER_DEFINED token's text is copied as stored (it is kept
+ * literally, not GPT-2-remapped); a NORMAL token's codepoint that the byte map
+ * does not cover is emitted as its own stored bytes. Both used to fatal()
+ * (audit 2026-11-12, E-018).
  *
  * Policy: tok_decode is the mechanical inverse of the vocab table -- id
  * in, that id's exact stored bytes out -- for EVERY id, special or not;
@@ -242,5 +251,10 @@ u32 tok_apply_chat(const Tok* t, const StokeMsg* msgs, u32 n, u32* ids,
    bos_id solely under add_bos_token. */
 u32 tok_bos(const Tok* t);
 u32 tok_eos(const Tok* t); /* tokenizer.ggml.eos_token_id */
+
+/* The length of tokenizer.ggml.tokens: every valid id is below it. The public
+ * stoke_detokenize checks a caller's id against this, so tok_decode's own
+ * out-of-range fatal stays an internal invariant. */
+u32 tok_vocab_size(const Tok* t);
 
 #endif /* STOKE_TOK_H */

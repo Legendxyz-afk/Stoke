@@ -715,6 +715,13 @@ struct Tok {
                                   point into vocab_str, not separately
                                   owned) -- CONTROL/USER_DEFINED only */
     u32           n_specials;
+    /* [vocab_size]: 1 where tok_decode copies the vocab string AS STORED
+     * (CONTROL and USER_DEFINED -- a special's text is kept literally, not
+     * GPT-2-remapped, which is also what llama.cpp's token_to_piece copies).
+     * Audit 2026-11-12, E-018: the remap path refused any such string holding
+     * a byte outside the map (a space, a non-Latin-1 character) by exiting
+     * the process, the first time the model generated it. */
+    u8*           raw_piece;
     u32 im_start_id; /* vocab id of literal "<|im_start|>", or UINT32_MAX
                          if this model's special table has none -- cached
                          at init so tok_apply_chatml never re-scans the
@@ -938,6 +945,7 @@ Tok* tok_from_gguf(const GgufFile* f) {
 
     t->specials = (SpecialEntry*)xcalloc(vocab_size > 0 ? vocab_size : 1,
                                           sizeof(SpecialEntry));
+    t->raw_piece = (u8*)xcalloc(vocab_size > 0 ? vocab_size : 1, 1);
     t->n_specials = 0;
     for (u32 id = 0; id < vocab_size; id++) {
         i64 ty = gguf_meta_arr_i64(f, "tokenizer.ggml.token_type", id);
@@ -948,6 +956,7 @@ Tok* tok_from_gguf(const GgufFile* f) {
                   id, (long long)ty);
         }
         if (ty != TOK_TYPE_CONTROL && ty != TOK_TYPE_USER_DEFINED) continue;
+        t->raw_piece[id] = 1;
         SpecialEntry* e = &t->specials[t->n_specials++];
         e->str = t->vocab_str[id];
         e->len = t->vocab_len[id];
@@ -1007,6 +1016,7 @@ void tok_free(Tok* t) {
     free(t->merges.slots);
     free(t->specials); /* entries' str point into vocab_str, freed above --
                            only the array itself is separately owned */
+    free(t->raw_piece);
     free(t);
 }
 
@@ -1034,6 +1044,18 @@ void tok_free(Tok* t) {
  * byte 0..255 has a byte_to_id[] entry, so this can never fail on content.
  */
 
+/* Emits one id under the caller-owns-with-a-cap rule: WRITTEN only while it
+ * fits, COUNTED always. Audit 2026-11-12, E-018: every encode path used to call
+ * fatal() -- exit(1), with no trap armed outside stoke_open -- the moment `cap`
+ * ran out, while stoke.h promises stoke_tokenize "returns the count it WOULD
+ * have written; a return greater than cap means size a buffer this big and
+ * call again". Saturates rather than wrapping: a count that wrapped to a small
+ * number would read as "it fit". */
+static void put_id(u32* ids, u32* n_out, u32 cap, u32 id) {
+    if (*n_out < cap) ids[*n_out] = id;
+    if (*n_out != UINT32_MAX) (*n_out)++;
+}
+
 /* llama-bpe's ignore_merges (llama-vocab.cpp:618): if the WHOLE fragment,
  * in GPT-2 byte->unicode remapped space, is itself a vocab entry, that id
  * is emitted and the merge loop never runs. The remapped space is the
@@ -1048,8 +1070,7 @@ void tok_free(Tok* t) {
  * string cannot possibly be one. */
 static bool ignore_merges_whole_fragment(const Tok* t, const u8* bytes,
                                           u64 nbytes, u8* scratch, u32* ids,
-                                          u32* n_out, u32 cap,
-                                          const char* fn) {
+                                          u32* n_out, u32 cap) {
     if (nbytes > (u64)t->max_token_len) return false;
     u64 w = 0;
     for (u64 i = 0; i < nbytes; i++) {
@@ -1060,24 +1081,18 @@ static bool ignore_merges_whole_fragment(const Tok* t, const u8* bytes,
     if (!strmap_find(&t->vocab_map, (const char*)scratch, (u32)w, &id)) {
         return false;
     }
-    if (*n_out >= cap) {
-        fatal("tok: %s -- output cap %u exceeded emitting whole-fragment "
-              "vocab id %u (see src/tok.h's tok_encode contract for cap "
-              "sizing)",
-              fn, cap, id);
-    }
-    ids[(*n_out)++] = id;
+    put_id(ids, n_out, cap, id);
     return true;
 }
 
 static void bpe_encode_fragment(const Tok* t, const u8* bytes, u64 nbytes,
                                  u32* ids, u32* n_out, u32 cap,
-                                 const char* fn, u8* remap_scratch) {
+                                 u8* remap_scratch) {
     if (nbytes == 0) return;
 
     if (t->ignore_merges &&
         ignore_merges_whole_fragment(t, bytes, nbytes, remap_scratch, ids,
-                                      n_out, cap, fn)) {
+                                      n_out, cap)) {
         return;
     }
 
@@ -1112,17 +1127,7 @@ static void bpe_encode_fragment(const Tok* t, const u8* bytes, u64 nbytes,
         sym_count--;
     }
 
-    for (u64 i = 0; i < sym_count; i++) {
-        if (*n_out >= cap) {
-            fatal("tok: %s -- output cap %u exceeded (BPE never "
-                  "emits more tokens than input CANONICAL bytes decode to, "
-                  "so cap >= 3*<input byte length> is always sufficient -- "
-                  "see src/tok.h's tok_encode contract -- check the "
-                  "caller's cap sizing)",
-                  fn, cap);
-        }
-        ids[(*n_out)++] = sym[i];
-    }
+    for (u64 i = 0; i < sym_count; i++) put_id(ids, n_out, cap, sym[i]);
     free(sym);
 }
 
@@ -1179,15 +1184,10 @@ static bool specials_find_longest(const Tok* t, const char* utf8, u64 len,
  * layered on top -- factored out UNCHANGED (not copy-pasted) so
  * encode_partitioned() below can call it once per gap between/around
  * special-token matches, and both tok_encode() and tok_encode_special()
- * reach this identical code. Appends to `ids`/`*n_out`, checking `cap`
- * before every write (bpe_encode_fragment's existing job). No-op if
- * len==0. `fn` names the public entry point this call originated from --
- * threaded through to bpe_encode_fragment so ITS cap-exceeded fatal names
- * the real caller too (this is the per-emitted-token check, reached far
- * more often than encode_partitioned's own special-id cap check below, so
- * it is the one most likely to actually fire against ordinary content). */
+ * reach this identical code. Appends to `ids`/`*n_out` through put_id: past
+ * `cap` it counts and does not write. No-op if len==0. */
 static void bpe_encode_span(const Tok* t, const u8* utf8, u64 len, u32* ids,
-                             u32* n_out, u32 cap, const char* fn) {
+                             u32* n_out, u32 cap) {
     if (len == 0) return;
 
     /* canon: worst case 3 canonical bytes per original byte (see the block
@@ -1213,7 +1213,7 @@ static void bpe_encode_span(const Tok* t, const u8* utf8, u64 len, u32* ids,
             (frag_end_ci < n_cp) ? cps[frag_end_ci].canon_off : canon_len;
 
         bpe_encode_fragment(t, canon + byte_start, byte_end - byte_start,
-                             ids, n_out, cap, fn, remap_scratch);
+                             ids, n_out, cap, remap_scratch);
 
         ci = frag_end_ci;
     }
@@ -1231,14 +1231,11 @@ static void bpe_encode_span(const Tok* t, const u8* utf8, u64 len, u32* ids,
  * own id is emitted directly (never run through BPE), and the scan
  * resumes immediately after the matched bytes. No whitespace stripping
  * around a match, no merging across the boundary. Appends to
- * `ids`/`*n_out`, checking `cap` before every write, including each
- * special id. `fn` names the public entry point this call originated
- * from (tok_encode/tok_encode_special/tok_apply_chatml), so the
- * cap-exceeded fatal below names the caller actually responsible instead
- * of a hardcoded guess. */
+ * `ids`/`*n_out` through put_id, special ids included: past `cap` it counts
+ * and does not write. */
 static void encode_partitioned(const Tok* t, const char* utf8, u64 len,
                                 u32* ids, u32* n_out, u32 cap,
-                                bool match_control, const char* fn) {
+                                bool match_control) {
     u64 gap_start = 0;
     u64 pos = 0;
     while (pos < len) {
@@ -1247,15 +1244,9 @@ static void encode_partitioned(const Tok* t, const char* utf8, u64 len,
                                    &spec_len)) {
             if (pos > gap_start) {
                 bpe_encode_span(t, (const u8*)utf8 + gap_start,
-                                 pos - gap_start, ids, n_out, cap, fn);
+                                 pos - gap_start, ids, n_out, cap);
             }
-            if (*n_out >= cap) {
-                fatal("tok: %s -- output cap %u exceeded emitting special "
-                      "token id %u (see src/tok.h's tok_encode/"
-                      "tok_encode_special contract for cap sizing)",
-                      fn, cap, spec_id);
-            }
-            ids[(*n_out)++] = spec_id;
+            put_id(ids, n_out, cap, spec_id);
             pos += spec_len;
             gap_start = pos;
         } else {
@@ -1264,7 +1255,7 @@ static void encode_partitioned(const Tok* t, const char* utf8, u64 len,
     }
     if (len > gap_start) {
         bpe_encode_span(t, (const u8*)utf8 + gap_start, len - gap_start, ids,
-                         n_out, cap, fn);
+                         n_out, cap);
     }
 }
 
@@ -1275,39 +1266,31 @@ static void encode_partitioned(const Tok* t, const char* utf8, u64 len,
 
 /* Shared body behind tok_encode/tok_encode_special: the two public entry
  * points differ ONLY in which special TYPES participate in matching
- * (`match_control`) and in the name that should appear in this function's
- * own fatal messages (`fn`) -- every other line used to be a byte-for-byte
- * copy between the two. Collapsing them here also means the
- * BOS-cap-exceeded fatal below is reachable (and tested) through EITHER
- * public wrapper, not just tok_encode. */
+ * (`match_control`) -- every other line used to be a byte-for-byte copy
+ * between the two. The BOS write is the first one either makes, so a cap of 0
+ * reaches put_id's count-without-writing here before any content. */
 static u32 encode_entry(const Tok* t, const char* utf8, u64 len, u32* ids,
-                         u32 cap, bool add_special, bool match_control,
-                         const char* fn) {
+                         u32 cap, bool add_special, bool match_control) {
     u32 n_out = 0;
 
-    if (add_special && t->add_bos_token) {
-        if (n_out >= cap) {
-            fatal("tok: %s -- cap %u too small to hold BOS", fn, cap);
-        }
-        ids[n_out++] = t->bos_id;
-    }
+    if (add_special && t->add_bos_token) put_id(ids, &n_out, cap, t->bos_id);
 
     if (len == 0) return n_out;
 
-    encode_partitioned(t, utf8, len, ids, &n_out, cap, match_control, fn);
+    encode_partitioned(t, utf8, len, ids, &n_out, cap, match_control);
     return n_out;
 }
 
 u32 tok_encode(const Tok* t, const char* utf8, u64 len, u32* ids, u32 cap,
                bool add_special) {
     return encode_entry(t, utf8, len, ids, cap, add_special,
-                         /*match_control=*/false, "tok_encode");
+                         /*match_control=*/false);
 }
 
 u32 tok_encode_special(const Tok* t, const char* utf8, u64 len, u32* ids,
                         u32 cap, bool add_special) {
     return encode_entry(t, utf8, len, ids, cap, add_special,
-                         /*match_control=*/true, "tok_encode_special");
+                         /*match_control=*/true);
 }
 
 /* ===========================================================================
@@ -1376,7 +1359,7 @@ u32 tok_apply_chatml(const Tok* t, const StokeMsg* msgs, u32 n, u32* ids,
          * inside `content` is byte-BPE'd as ordinary text here, never
          * matched as a turn boundary. */
         encode_partitioned(t, buf, total, ids, &n_out, cap,
-                            /*match_control=*/false, "tok_apply_chatml");
+                            /*match_control=*/false);
         free(buf);
 
         if (n_out >= cap) {
@@ -1387,7 +1370,7 @@ u32 tok_apply_chatml(const Tok* t, const StokeMsg* msgs, u32 n, u32* ids,
         ids[n_out++] = t->im_end_id;
 
         encode_partitioned(t, "\n", 1, ids, &n_out, cap,
-                            /*match_control=*/false, "tok_apply_chatml");
+                            /*match_control=*/false);
     }
 
     if (n_out >= cap) {
@@ -1397,8 +1380,17 @@ u32 tok_apply_chatml(const Tok* t, const StokeMsg* msgs, u32 n, u32* ids,
     }
     ids[n_out++] = t->im_start_id;
     encode_partitioned(t, "assistant\n", 10, ids, &n_out, cap,
-                        /*match_control=*/false, "tok_apply_chatml");
+                        /*match_control=*/false);
 
+    /* The encodes above COUNT past `cap` rather than stop (put_id), so the
+     * last one can overrun with no special after it to notice. The cap
+     * contract here is still "sized to the bound, or fatal": stoke.c refuses a
+     * cap below stoke_chat_template_bound before calling, so this is an
+     * internal invariant and not a caller-reachable exit. */
+    if (n_out > cap) {
+        fatal("tok: tok_apply_chatml -- cap %u exceeded (needed %u ids)", cap,
+              n_out);
+    }
     return n_out;
 }
 
@@ -1458,7 +1450,7 @@ static void llama3_turn(const Tok* t, const char* role, u64 role_len,
     }
     ids[(*n_out)++] = t->hdr_start_id;
     encode_partitioned(t, role, role_len, ids, n_out, cap,
-                        /*match_control=*/false, "tok_apply_llama3");
+                        /*match_control=*/false);
     if (*n_out >= cap) {
         fatal("tok: tok_apply_llama3 -- cap %u exceeded at <|end_header_id|>", cap);
     }
@@ -1473,7 +1465,7 @@ static void llama3_turn(const Tok* t, const char* role, u64 role_len,
      * tok_apply_chatml: a literal "<|eot_id|>" inside untrusted content is
      * byte-BPE'd as text here, never matched as a turn boundary. */
     encode_partitioned(t, buf, total, ids, n_out, cap,
-                        /*match_control=*/false, "tok_apply_llama3");
+                        /*match_control=*/false);
     free(buf);
 
     if (close_turn) {
@@ -1578,6 +1570,12 @@ u32 tok_apply_llama3(const Tok* t, const StokeMsg* msgs, u32 n, u32* ids,
     /* The generation prompt: an assistant header with NO <|eot_id|>, which is
      * what leaves the model generating rather than closing a turn. */
     llama3_turn(t, "assistant", 9, "", 0, ids, &n_out, cap, false);
+    /* Same invariant as tok_apply_chatml's last check: the encodes count past
+     * `cap`, and stoke.c never calls this with a cap below the bound. */
+    if (n_out > cap) {
+        fatal("tok: tok_apply_llama3 -- cap %u exceeded (needed %u ids)", cap,
+              n_out);
+    }
     return n_out;
 }
 
@@ -1596,6 +1594,9 @@ u32 tok_apply_chat(const Tok* t, const StokeMsg* msgs, u32 n, u32* ids,
 }
 
 u32 tok_decode(const Tok* t, u32 id, char* buf, u32 cap) {
+    /* Out of range is still an INTERNAL invariant here: every id the engine
+     * produces is a vocab index, and the public stoke_detokenize checks the
+     * range first and answers a caller's bad id with STOKE_ERR_INVALID_ARG. */
     if (id >= t->vocab_size) {
         fatal("tok: tok_decode -- id %u out of range (vocab size %u)", id,
               t->vocab_size);
@@ -1603,28 +1604,46 @@ u32 tok_decode(const Tok* t, u32 id, char* buf, u32 cap) {
     const char* s = t->vocab_str[id];
     u32         slen = t->vocab_len[id];
 
+    /* ▶ Audit 2026-11-12, E-018: every branch below COUNTS past `cap` and
+     * never writes there -- the caller-owns-with-a-cap rule stoke.h states for
+     * stoke_detokenize. This used to fatal() (exit(1), no trap armed) on a
+     * too-small cap, and on any vocab string holding a codepoint outside the
+     * GPT-2 byte map -- the latter fired the first time a model GENERATED such
+     * a token, mid-stream, ending the server under every other client. */
     u32 w = 0;
+
+    /* A CONTROL or USER_DEFINED token's text is stored literally, not
+     * remapped, so it is copied as stored. That is what llama.cpp's
+     * token_to_piece does, and it is what the remap path below already
+     * produced for every special whose bytes sit in the map's identity range
+     * (all of ChatML and Llama-3's) -- the copy differs only where the remap
+     * path used to exit: a space, or anything outside Latin-1. */
+    if (t->raw_piece[id]) {
+        for (u32 i = 0; i < slen; i++) {
+            if (w < cap) buf[w] = s[i];
+            w++;
+        }
+        return w;
+    }
+
     u64 pos = 0;
     while (pos < slen) {
         u32 clen;
         u32 cp = utf8_decode_one((const u8*)s, slen, pos, &clen);
-        if (cp >= TOK_CPT_TABLE_SIZE || t->cpt_to_byte[cp] < 0) {
-            fatal("tok: tok_decode -- id %u ('%.*s') contains codepoint "
-                  "U+%04X which is not a valid GPT-2 byte-remap codepoint "
-                  "-- tok_decode covers any vocab string built entirely "
-                  "from that map's codepoints: every byte-BPE token, and "
-                  "every CONTROL/USER_DEFINED special token whose bytes "
-                  "lie in the byte-remap's identity range (0x21-0x7E, "
-                  "0xA1-0xAC, 0xAE-0xFF), since special strings are stored "
-                  "literally, not GPT-2-remapped -- a vocab string outside "
-                  "that, e.g. a non-ASCII added token, is not supported",
-                  id, (int)slen, s, cp);
+        if (cp < TOK_CPT_TABLE_SIZE && t->cpt_to_byte[cp] >= 0) {
+            if (w < cap) buf[w] = (char)(u8)t->cpt_to_byte[cp];
+            w++;
+        } else {
+            /* A NORMAL token holding a codepoint the byte map does not cover
+             * was stored un-remapped by whatever converted it, so its bytes
+             * ARE the text: emitted as stored. (llama.cpp substitutes an
+             * "[UNK_BYTE_0x..]" marker here; the stored bytes are the better
+             * answer for a token whose text is plain UTF-8.) */
+            for (u32 k = 0; k < clen; k++) {
+                if (w < cap) buf[w] = s[pos + k];
+                w++;
+            }
         }
-        if (w >= cap) {
-            fatal("tok: tok_decode -- cap %u exceeded decoding id %u", cap,
-                  id);
-        }
-        buf[w++] = (char)(u8)t->cpt_to_byte[cp];
         pos += clen;
     }
     return w;
@@ -1632,6 +1651,7 @@ u32 tok_decode(const Tok* t, u32 id, char* buf, u32 cap) {
 
 u32 tok_bos(const Tok* t) { return t->bos_id; }
 u32 tok_eos(const Tok* t) { return t->eos_id; }
+u32 tok_vocab_size(const Tok* t) { return t->vocab_size; }
 
 int tok_has_chatml(const Tok* t) {
     return t && t->im_start_id != UINT32_MAX && t->im_end_id != UINT32_MAX;
