@@ -735,36 +735,18 @@ static void scratch_free(SeqScratch* sc) {
     free(sc->s_x); free(sc->s_h); free(sc->s_xout); free(sc->s_logits);
 }
 
-Model* model_open(const char* path) {
-    att_env_init();
-    GgufFile* f = gguf_open(path);
-
+static Model* __attribute__((noinline))
+model_open_impl(GgufFile* f, const char* path, Model** m_out) {
     const char* arch = gguf_meta_str(f, "general.architecture");
-    /* ⚠ The ROPE TYPE is a property of the architecture and choosing wrong
-     * produces plausible-looking garbage rather than an error: llama.cpp's
-     * llama_model_rope_type() is NORM for LLM_ARCH_LLAMA and NEOX for
-     * LLM_ARCH_QWEN3 (llama-model.cpp:1329/1367 vs :1386/1439). Adding an
-     * architecture here means reading that function for it, not assuming
-     * it matches the one already implemented. */
     bool is_qwen3 = (strcmp(arch, "qwen3") == 0);
     bool is_llama = (strcmp(arch, "llama") == 0);
     if (!is_qwen3 && !is_llama) {
-        char arch_buf[128];
-        snprintf(arch_buf, sizeof arch_buf, "%s", arch);
-        gguf_close(f);
         fatal("model: '%s' -- general.architecture is '%s', expected "
               "'qwen3' or 'llama' (this loader implements those two)",
-              path, arch_buf);
+              path, arch);
     }
     RopeKind rope_kind = is_llama ? ROPE_NORM : ROPE_NEOX;
 
-    /* ⚠ OWN THE ARCHITECTURE STRING BEFORE ANY gguf_close(). `arch` points at
-     * kv->str_val inside `f`, and gguf_close() frees it -- so every fatal()
-     * below that names the architecture would be reading freed memory, on
-     * exactly the error paths that are hardest to notice. This is the same
-     * trap the token_embd block below already guards against by copying its
-     * fields to locals first; the arch string joined it when the hyperparameter
-     * keys became architecture-prefixed. */
     char arch_own[64];
     snprintf(arch_own, sizeof arch_own, "%s", arch);
     arch = arch_own;
@@ -790,42 +772,35 @@ Model* model_open(const char* path) {
 
     if (n_layer == 0 || n_embd == 0 || n_ff == 0 || n_head == 0 ||
         n_head_kv == 0 || head_dim == 0) {
-        gguf_close(f);
         fatal("model: '%s' -- one of block_count/embedding_length/"
               "feed_forward_length/head_count/head_count_kv/key_length is 0",
               path);
     }
     if (ctx_len <= 0) {
-        gguf_close(f);
         fatal("model: '%s' -- %s.context_length=%lld must be positive",
               path, arch, (long long)ctx_len);
     }
     if (value_len != head_dim) {
-        gguf_close(f);
         fatal("model: '%s' -- %s.attention.value_length=%u != "
               "%s.attention.key_length=%u (M2 requires them equal)",
               path, arch, value_len, arch, head_dim);
     }
     if (n_head % n_head_kv != 0) {
-        gguf_close(f);
         fatal("model: '%s' -- %s.attention.head_count=%u not divisible "
               "by head_count_kv=%u (GQA group size must be exact)",
               path, arch, n_head, n_head_kv);
     }
     if (head_dim % 2 != 0) {
-        gguf_close(f);
         fatal("model: '%s' -- %s.attention.key_length=%u must be even "
               "(both rope kinds rotate head_dim/2 pairs)",
               path, arch, head_dim);
     }
     if (!(isfinite(freq_base) && freq_base > 0.0f)) {
-        gguf_close(f);
         fatal("model: '%s' -- %s.rope.freq_base=%g must be finite and "
               "positive",
               path, arch, (double)freq_base);
     }
     if (!(isfinite(eps) && eps >= 0.0f)) {
-        gguf_close(f);
         fatal("model: '%s' -- %s.attention.layer_norm_rms_epsilon=%g "
               "must be finite and non-negative",
               path, arch, (double)eps);
@@ -836,34 +811,24 @@ Model* model_open(const char* path) {
                       : STOKE_M2_MAX_CTX;
 
     const GgufTensor* tok_embd = gguf_tensor_by_name(f, "token_embd.weight");
-    /* Copy every field the error paths below might report to LOCALS
-     * BEFORE any gguf_close(f) -- tok_embd points into f->tensors, which
-     * gguf_close() frees, so reading tok_embd->* in a fatal() call AFTER
-     * closing would be a use-after-free (the exact bug class gguf.c's own
-     * gguf_open() already guards against at its tensor-offset checks; W2/
-     * ASan caught the same mistake here against the real Q4_K_M dev file,
-     * whose weight tensors are the unsupported-type branch below). */
     u32 te_n_dims = tok_embd->n_dims;
     u64 te_dims0 = tok_embd->dims[0];
     u32 te_type = tok_embd->type;
     u32 n_vocab = (u32)tok_embd->dims[1];
 
     if (te_n_dims != 2 || te_dims0 != n_embd) {
-        gguf_close(f);
         fatal("model: tensor 'token_embd.weight' has n_dims=%u dims[0]=%llu, "
               "expected n_dims=2 dims[0]=%u (embedding_length)",
               te_n_dims, (unsigned long long)te_dims0, n_embd);
     }
     if (te_type != GGUF_GGML_TYPE_F32 && te_type != GGUF_GGML_TYPE_Q8_0 &&
         te_type != GGUF_GGML_TYPE_Q4_K && te_type != GGUF_GGML_TYPE_Q6_K) {
-        gguf_close(f);
         fatal("model: tensor 'token_embd.weight' has ggml type %u -- only "
               "F32(%u)/Q8_0(%u)/Q4_K(%u)/Q6_K(%u) are supported",
               te_type, (u32)GGUF_GGML_TYPE_F32, (u32)GGUF_GGML_TYPE_Q8_0,
               (u32)GGUF_GGML_TYPE_Q4_K, (u32)GGUF_GGML_TYPE_Q6_K);
     }
     if (n_vocab == 0) {
-        gguf_close(f);
         fatal("model: tensor 'token_embd.weight' dims[1] (vocab size) is 0");
     }
 
@@ -879,6 +844,7 @@ Model* model_open(const char* path) {
 
     Model* m = (Model*)xcalloc(1, sizeof(Model));
     m->f = f;
+    *m_out = m;
     m->n_layer = n_layer;
     m->n_embd = n_embd;
     m->n_ff = n_ff;
@@ -1013,8 +979,29 @@ Model* model_open(const char* path) {
     /* Both of main.c's paths call pool_start before this, so this is the call
      * that actually sizes it and the per-forward one never allocates. */
     att_ws_ensure(m);
-
     return m;
+}
+
+Model* model_open_gguf(GgufFile* f, const char* path) {
+    att_env_init();
+    Model* m_own = NULL;
+    StokeTrap trap;
+    stoke_trap_push(&trap);
+    if (STOKE_TRAP_ARMED(trap)) {
+        Model* m = model_open_impl(f, path, &m_own);
+        stoke_trap_pop(&trap);
+        return m;
+    }
+    if (m_own) model_close(m_own);
+    else gguf_close(f);
+    char msg[STOKE_ERRMSG_CAP];
+    snprintf(msg, sizeof msg, "%s", stoke_errmsg);
+    fatal("%s", msg);
+}
+
+Model* model_open(const char* path) {
+    GgufFile* f = gguf_open(path);
+    return model_open_gguf(f, path);
 }
 
 void model_close(Model* m) {

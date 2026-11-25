@@ -107,7 +107,6 @@ typedef struct {
 } SamplePend;
 
 struct stoke_engine {
-    GgufFile*  gf;
     Tok*       tok;
     Model*     model;
     KvStore*   store;
@@ -236,7 +235,11 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
         pool_held = 1;
         gf    = gguf_open(gguf_path);
         tok   = tok_from_gguf(gf);
-        model = model_open(gguf_path);
+        /* Transfer single GgufFile ownership into model_open_gguf so we only
+         * map and pin the model once (audit E-023). */
+        GgufFile* gf_pass = (GgufFile*)gf;
+        gf    = NULL;
+        model = model_open_gguf(gf_pass, gguf_path);
 
         u32 ctx = want_ctx ? want_ctx : model_max_ctx(model);
         if (ctx > model_max_ctx(model)) {
@@ -260,7 +263,7 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
         sched = sched_open(store, ctx, &sh, dedup ? true : false);
 
         e = (stoke_engine*)xcalloc(1, sizeof(stoke_engine));
-        e->gf = gf; e->tok = tok; e->model = model;
+        e->tok = tok; e->model = model;
         e->store = store; e->host = host; e->sched = sched;
         e->max_ctx = ctx;
         e->n_vocab = model_n_vocab(model);
@@ -301,7 +304,15 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
     if (tok)   tok_free((Tok*)tok);
     if (gf)    gguf_close((GgufFile*)gf);
     if (pool_held) pool_release();
-    if (e)     free((void*)e);
+    if (e) {
+        if (e->slots) {
+            for (u32 i = 0; i < e->n_slots; i++) free(e->slots[i].hist);
+            free(e->slots);
+        }
+        free(e->sample_scratch.v);
+        free(e->sample_scratch.idx);
+        free((void*)e);
+    }
     return NULL;
 }
 
@@ -321,7 +332,6 @@ void stoke_close(stoke_engine* e) {
     kv_store_close(e->store);
     model_close(e->model);
     tok_free(e->tok);
-    gguf_close(e->gf);
     pool_release();
     free(e);
 }

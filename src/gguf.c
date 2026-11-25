@@ -299,7 +299,6 @@ static void map_open(const char* path, MappedFile* mf) {
     mf->size = size;
     mf->file_h = fh;
     mf->map_h = mh;
-    map_pin(mf);
 }
 
 static void map_close(MappedFile* mf) {
@@ -338,7 +337,6 @@ static void map_open(const char* path, MappedFile* mf) {
     mf->base = base;
     mf->size = size;
     mf->fd = fd;
-    map_pin(mf);
 }
 
 static void map_close(MappedFile* mf) {
@@ -744,8 +742,93 @@ static void parse_tensor_info(const u8* base, u64 size, u64* cur,
  * ===========================================================================
  */
 
+static GgufFile* __attribute__((noinline))
+gguf_open_impl(const char* path, MappedFile* mf_out,
+               GgufKv** kvs_out, u64* kv_cnt_out,
+               GgufTensor** ten_out, u64* ten_cnt_out,
+               GgufFile** f_out) {
+    MappedFile mf = *mf_out;
+    const u8* base = mf.base;
+    u64       size = mf.size;
+    u64 tensor_count = rd_u64(base, size, 8);
+    u64 kv_count = rd_u64(base, size, 16);
+
+    u64 cur = 24;
+    require_plausible_count(kv_count, size - cur, 13, "metadata_kv_count");
+    require_plausible_count(tensor_count, size - cur, 24, "tensor_count");
+
+    GgufKv* kvs = (GgufKv*)xcalloc(kv_count ? kv_count : 1, sizeof(GgufKv));
+    *kvs_out = kvs;
+    *kv_cnt_out = kv_count;
+    for (u64 i = 0; i < kv_count; i++) {
+        parse_kv(base, size, &cur, &kvs[i]);
+    }
+
+    GgufTensor* tensors =
+        (GgufTensor*)xcalloc(tensor_count ? tensor_count : 1, sizeof(GgufTensor));
+    *ten_out = tensors;
+    *ten_cnt_out = tensor_count;
+    for (u64 i = 0; i < tensor_count; i++) {
+        parse_tensor_info(base, size, &cur, &tensors[i]);
+    }
+
+    GgufFile* f = (GgufFile*)xcalloc(1, sizeof(GgufFile));
+    f->mf = mf;
+    f->kvs = kvs;
+    f->kv_count = kv_count;
+    f->tensors = tensors;
+    f->tensor_count = tensor_count;
+    *f_out = f;
+
+    i64 alignment_i64 = gguf_meta_i64_or(f, "general.alignment", 32);
+    if (alignment_i64 <= 0) {
+        fatal("gguf: '%s' -- general.alignment must be positive, got %lld",
+              path, (long long)alignment_i64);
+    }
+    u64 alignment = (u64)alignment_i64;
+
+    u64 pad = (alignment - (cur % alignment)) % alignment;
+    u64 data_start = cur + pad;
+    if (data_start > size) {
+        fatal("gguf: '%s' -- data section start (%llu) is past end of "
+              "file (size %llu) after %llu-byte alignment padding",
+              path, (unsigned long long)data_start, (unsigned long long)size,
+              (unsigned long long)alignment);
+    }
+
+    for (u64 i = 0; i < tensor_count; i++) {
+        GgufTensor* t = &tensors[i];
+        u64         rel = t->offset;
+        if (rel % alignment != 0) {
+            fatal("gguf: '%s' -- tensor '%s' offset %llu is not a "
+                  "multiple of alignment %llu",
+                  path, t->name, (unsigned long long)rel,
+                  (unsigned long long)alignment);
+        }
+        if (rel > size - data_start) {
+            fatal("gguf: '%s' -- tensor '%s' offset %llu + data section "
+                  "start %llu exceeds file size %llu",
+                  path, t->name, (unsigned long long)rel,
+                  (unsigned long long)data_start, (unsigned long long)size);
+        }
+        u64 abs_off = data_start + rel;
+        char what_buf[300];
+        snprintf(what_buf, sizeof what_buf, "tensor '%s' data", t->name);
+        require_fits(size, abs_off, t->nbytes, what_buf);
+        t->data = base + abs_off;
+    }
+
+    return f;
+}
+
 GgufFile* gguf_open(const char* path) {
     MappedFile mf;
+    memset(&mf, 0, sizeof mf);
+#ifdef _WIN32
+    mf.file_h = INVALID_HANDLE_VALUE;
+#else
+    mf.fd = -1;
+#endif
     map_open(path, &mf);
 
     const u8* base = mf.base;
@@ -771,99 +854,49 @@ GgufFile* gguf_open(const char* path) {
               "supported)",
               path, version);
     }
-    u64 tensor_count = rd_u64(base, size, 8);
-    u64 kv_count = rd_u64(base, size, 16);
 
-    u64 cur = 24;
-    /* Conservative plausibility pre-checks against the whole remaining
-     * file: the KV section and tensor_info section together can consume
-     * at most size-24 bytes, so bounding each count against that whole
-     * remainder never rejects a valid file, while rejecting any count
-     * that's flatly impossible before we allocate or loop on it. Minimums:
-     * a KV needs >= 8 (key_len) + 0 (key) + 4
-     * (value_type) + 1 (smallest value, UINT8/INT8/BOOL) = 13 bytes; a
-     * tensor_info needs >= 8 (name_len) + 0 (name) + 4 (n_dims, allowing
-     * n_dims==0) + 4 (ggml_type) + 8 (offset) = 24 bytes. */
-    require_plausible_count(kv_count, size - cur, 13, "metadata_kv_count");
-    require_plausible_count(tensor_count, size - cur, 24, "tensor_count");
+    GgufFile*   f_own       = NULL;
+    GgufKv*     kvs_own     = NULL;
+    u64         kv_cnt_own  = 0;
+    GgufTensor* ten_own     = NULL;
+    u64         ten_cnt_own = 0;
 
-    GgufKv* kvs = (GgufKv*)xcalloc(kv_count ? kv_count : 1, sizeof(GgufKv));
-    for (u64 i = 0; i < kv_count; i++) {
-        parse_kv(base, size, &cur, &kvs[i]);
+    StokeTrap trap;
+    stoke_trap_push(&trap);
+    if (STOKE_TRAP_ARMED(trap)) {
+        GgufFile* f = gguf_open_impl(path, &mf, &kvs_own, &kv_cnt_own,
+                                     &ten_own, &ten_cnt_own, &f_own);
+        stoke_trap_pop(&trap);
+        /* Pin/prefetch only AFTER all validation succeeds (audit E-022). */
+        map_pin(&f->mf);
+        return f;
     }
 
-    GgufTensor* tensors =
-        (GgufTensor*)xcalloc(tensor_count ? tensor_count : 1, sizeof(GgufTensor));
-    for (u64 i = 0; i < tensor_count; i++) {
-        parse_tensor_info(base, size, &cur, &tensors[i]);
-    }
-
-    GgufFile* f = (GgufFile*)xcalloc(1, sizeof(GgufFile));
-    f->mf = mf;
-    f->kvs = kvs;
-    f->kv_count = kv_count;
-    f->tensors = tensors;
-    f->tensor_count = tensor_count;
-
-    /* general.alignment: UINT32 key, default 32 when absent. Looked up
-     * through the public _or getter -- safe here because it only reads
-     * f->kvs/f->kv_count, both already fully populated; f->tensors[*].data
-     * (not yet set) is untouched by this call. A present-but-wrong-type
-     * key still fatals through gguf_meta_i64, which is intentional (see
-     * gguf.h). */
-    i64 alignment_i64 = gguf_meta_i64_or(f, "general.alignment", 32);
-    if (alignment_i64 <= 0) {
-        gguf_close(f);
-        fatal("gguf: '%s' -- general.alignment must be positive, got %lld",
-              path, (long long)alignment_i64);
-    }
-    u64 alignment = (u64)alignment_i64;
-
-    u64 pad = (alignment - (cur % alignment)) % alignment;
-    u64 data_start = cur + pad; /* cur <= size already; pad < alignment, so
-                                    this cannot overflow */
-    if (data_start > size) {
-        gguf_close(f);
-        fatal("gguf: '%s' -- data section start (%llu) is past end of "
-              "file (size %llu) after %llu-byte alignment padding",
-              path, (unsigned long long)data_start, (unsigned long long)size,
-              (unsigned long long)alignment);
-    }
-
-    for (u64 i = 0; i < tensor_count; i++) {
-        GgufTensor* t = &tensors[i];
-        u64         rel = t->offset;
-        if (rel % alignment != 0) {
-            /* Copy the tensor name to the stack BEFORE gguf_close(f): `t`
-             * points into f->tensors, which gguf_close() frees, so using
-             * t->name in the fatal() call AFTER closing would read freed
-             * memory (caught by ASan: heap-use-after-free, gguf.c, during
-             * the WSL sanitizer matrix). */
-            char name_buf[256];
-            snprintf(name_buf, sizeof name_buf, "%s", t->name);
-            gguf_close(f);
-            fatal("gguf: '%s' -- tensor '%s' offset %llu is not a "
-                  "multiple of alignment %llu",
-                  path, name_buf, (unsigned long long)rel,
-                  (unsigned long long)alignment);
+    /* Trapped failure inside gguf_open: release partial allocations, handles,
+     * and mapping before re-raising to the outer handler (audit E-022). */
+    if (f_own) {
+        gguf_close(f_own);
+    } else {
+        if (kvs_own) {
+            for (u64 i = 0; i < kv_cnt_own; i++) {
+                free(kvs_own[i].key);
+                free(kvs_own[i].str_val);
+                free(kvs_own[i].arr_str_cache);
+                free(kvs_own[i].arr_str_blob);
+            }
+            free(kvs_own);
         }
-        if (rel > size - data_start) {
-            char name_buf[256];
-            snprintf(name_buf, sizeof name_buf, "%s", t->name);
-            gguf_close(f);
-            fatal("gguf: '%s' -- tensor '%s' offset %llu + data section "
-                  "start %llu exceeds file size %llu",
-                  path, name_buf, (unsigned long long)rel,
-                  (unsigned long long)data_start, (unsigned long long)size);
+        if (ten_own) {
+            for (u64 i = 0; i < ten_cnt_own; i++) {
+                free((void*)ten_own[i].name);
+            }
+            free(ten_own);
         }
-        u64 abs_off = data_start + rel;
-        char what_buf[300];
-        snprintf(what_buf, sizeof what_buf, "tensor '%s' data", t->name);
-        require_fits(size, abs_off, t->nbytes, what_buf);
-        t->data = base + abs_off;
+        map_close(&mf);
     }
-
-    return f;
+    char msg[STOKE_ERRMSG_CAP];
+    snprintf(msg, sizeof msg, "%s", stoke_errmsg);
+    fatal("%s", msg);
 }
 
 void gguf_close(GgufFile* f) {

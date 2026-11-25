@@ -105,8 +105,16 @@ KvStore* kv_store_open(u32 n_layer, u32 capacity_blocks, u32 n_head_kv,
      * as one contiguous run per layer. */
     u64 total = (u64)n_layer * capacity_blocks * BP_BLOCK_TOKENS *
                 (u64)n_head_kv * st->vec_bytes;
-    st->k = (u8*)xcalloc((size_t)total, 1);
-    st->v = (u8*)xcalloc((size_t)total, 1);
+    st->k = (u8*)calloc((size_t)total ? (size_t)total : 1u, 1);
+    st->v = (u8*)calloc((size_t)total ? (size_t)total : 1u, 1);
+    if (!st->k || !st->v) {
+        free(st->k);
+        free(st->v);
+        bp_close(st->pool);
+        free(st);
+        fatal("kv: out of memory allocating KV arenas (%llu bytes each)",
+              (unsigned long long)total);
+    }
     return st;
 }
 

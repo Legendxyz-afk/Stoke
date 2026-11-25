@@ -53,6 +53,10 @@ typedef struct Model Model;
  * borrowed from the mmap -- see gguf.h's GgufTensor.data comment), so
  * model_close() is the only way to release it. Never returns NULL. */
 Model* model_open(const char* path);
+/* Opens from an already-parsed GgufFile, taking ownership of `f` (closes it on
+ * error or in model_close) so callers like stoke_open only map the file once
+ * (audit E-023). */
+Model* model_open_gguf(GgufFile* f, const char* path);
 
 /* Closes the owned GgufFile and frees every allocation. `m` may be NULL
  * (no-op). */
