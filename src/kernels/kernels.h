@@ -8,10 +8,12 @@
  *     output) is required; bit-matching llama.cpp's own reduction order is
  *     explicitly not.
  *   - Weights stay quantized in the mmap; dequantization happens ONLY
- *     inside the dot kernels (vec_dot_q8_0_f32) or the explicit
- *     dequant_row_q8_0 -- callers never materialize a dequantized tensor.
- *   - Every function here is a pure function of its arguments: no globals,
- *     no allocation (callers own all scratch space; at M2 none is needed).
+ *     inside the dot kernels (vec_dot_q8_0_f32 / integer SIMD cores) or
+ *     the explicit dequant_row_q8_0 -- callers never materialize a
+ *     dequantized tensor.
+ *   - Runtime kernel-selector statics live in vec.c and are resolved on the
+ *     dispatching thread before workers run (via kernels_init() or first use);
+ *     kernels themselves take no locks and do no allocation.
  *
  * Split across this directory (implementation detail, not part of the
  * contract): f16.c (f16_to_f32), q8_0.c (dequant_row_q8_0,
@@ -268,6 +270,11 @@ void matvec_batch(const GgufTensor* w, const f32* const* x, u64 n_in,
  * Overrides the env for the rest of the process. Dispatching thread only. */
 #define KERNELS_PAD_TAIL_AUTO 0xFFFFFFFEu
 void kernels_set_pad_tail(u32 min_remainder);
+
+/* Resolve kernel selector and tail-padding env vars up front (called by
+ * stoke_open() under its trap so invalid env values fail at open time rather
+ * than aborting inside stoke_step()). Idempotent. */
+void kernels_init(void);
 
 /* ---- normalization / positional / activation ---- */
 

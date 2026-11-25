@@ -1499,10 +1499,10 @@ u32 tok_apply_chatml(const Tok* t, const StokeMsg* msgs, u32 n, u32* ids,
  * "what counts as space" cannot drift between the template and the regex that
  * tokenizes its output.
  *
- * WARNING: Python's str.isspace() is White_Space PLUS the controls 0x1C-0x1F,
- * which this table does not carry. Content beginning with U+001C would keep it
- * where llama.cpp strips it. Named rather than papered over; test_tok.c pins
- * the ASCII and U+00A0 cases that actually occur. */
+ * Note: Python's str.isspace() is White_Space PLUS the controls 0x1C-0x1F,
+ * which src/unicode_data.h DOES carry (generated from Python str.isspace()).
+ * That makes \s and trim_ws() slightly wider than llama.cpp's 25-codepoint
+ * table (by 0x1C-0x1F); test_tok.c pins the ASCII and U+00A0 cases. */
 static void trim_ws(const char* s, u64 len, const char** out, u64* out_len) {
     u64 b = 0;
     while (b < len) {

@@ -1,24 +1,24 @@
-/* src/model.h -- M2 Qwen3 scalar forward pass: config load, per-position
- * forward, tied-head logits, and greedy generate.
+/* src/model.h -- Qwen3 and Llama forward pass: config load, per-position and
+ * batched forward, tied-head logits, and greedy/sampled generate.
  *
  * Contract (M2 op-spec design note, docs/superpowers/design-notes/
  * 2026-07-19-m2-op-spec-and-parity-protocol.md, sections 3/4/6, and
  * .superpowers/sdd/m2-probe-notes.md P3.3/P3.4):
- *   - model_open() reads every REQUIRED qwen3.* config key (fatal if
+ *   - model_open() reads the architecture's config keys (fatal if
  *     absent/wrong type/inconsistent -- e.g. value_length != key_length,
  *     head_count not divisible by head_count_kv), validates general.
- *     architecture == "qwen3", validates EVERY per-layer tensor's shape
- *     (and, for weight matrices, ggml type -- F32 or Q8_0 only) against
- *     the config-derived expectation, and resolves the tied-LM-head rule
- *     (use `output.weight` if present, else tie to `token_embd.weight`).
- *     Never returns NULL; any mismatch is a fatal() naming the tensor/key.
+ *     architecture ("qwen3" or "llama"), validates EVERY per-layer tensor's
+ *     shape (and, for weight matrices, ggml type -- F32, Q8_0, Q4_K, or
+ *     Q6_K) against the config-derived expectation, and resolves the
+ *     tied-LM-head rule (use `output.weight` if present, else tie to
+ *     `token_embd.weight`). Never returns NULL; any mismatch is a fatal()
+ *     naming the tensor/key.
  *   - All activations f32; weights stay quantized in the mmap and are
  *     dequantized only inside kernels.h's matvec/dequant_row_q8_0 calls
  *     (or this file's own single-row embedding lookup, same rule) --
  *     never a materialized dequantized weight matrix.
- *   - Every scratch buffer the forward pass needs is allocated once, at
- *     model_open() time, and reused by every call -- no allocation in the
- *     per-token loop.
+ *   - Core scratch buffers are allocated at model_open() and grown on demand
+ *     for batched decode/prefill; per-token decode does not allocate once sized.
  *   - Per-position, per-layer op order is EXACTLY ref_forward.py's
  *     Qwen3Ref.forward_position (the trust-order authority per the M2
  *     note section 9): rmsnorm(attn_norm) -> Q/K/V matvec -> per-head
@@ -31,8 +31,7 @@
  *   - Determinism: fixed accumulation order throughout (inherited from
  *     kernels.h's own contract; this file adds no reductions of its own
  *     beyond calling those kernels in a fixed sequence).
- *   - No new file-scope mutable globals -- all state lives in Model/Kv,
- *     passed explicitly. Every abort routes through fatal() (common.h).
+ *   - Every abort routes through fatal() (common.h).
  */
 #ifndef STOKE_MODEL_H
 #define STOKE_MODEL_H

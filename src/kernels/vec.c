@@ -494,6 +494,12 @@ static void q4k_select(void) {
 #endif
 }
 
+void kernels_init(void) {
+    pad_select();
+    q6k_select();
+    q4k_select();
+}
+
 static void rows_q6_k_batch_avx2(void* vctx, u64 begin, u64 end) {
     rows_kquant_batch_avx2((const BatchRowJob*)vctx, begin, end,
                            g_q6k_maddubs ? vec_dot_q6_k_q8_k_xn_maddubs_avx2

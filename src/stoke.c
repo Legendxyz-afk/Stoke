@@ -17,6 +17,7 @@
 #include "common.h"
 
 #include "gguf.h"
+#include "kernels/kernels.h"
 #include "kv.h"
 #include "model.h"
 #include "pool.h"
@@ -233,6 +234,7 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
          * second caller of a stack that is already gated, not a new one. */
         pool_acquire(n_threads);
         pool_held = 1;
+        kernels_init();
         gf    = gguf_open(gguf_path);
         tok   = tok_from_gguf(gf);
         /* Transfer single GgufFile ownership into model_open_gguf so we only
