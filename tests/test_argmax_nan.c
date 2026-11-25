@@ -19,6 +19,17 @@ static void ok(const char* what, bool cond) {
 }
 
 int main(void) {
+    /* The twin may only be CALLED where the dispatcher would call it
+     * (simd.h: "CALLERS MUST CHECK kernels_cpu_has_avx_vnni()"); elsewhere it
+     * is an illegal instruction, not a failed check. Refused loudly, as
+     * test_simd does, rather than skipped: a box that cannot run this cannot
+     * vouch for E-034 either (2026-11-25 audit, G-16). */
+    if (!kernels_cpu_has_avx_vnni()) {
+        printf("test_argmax_nan: FAIL -- this CPU has no AVX-VNNI, so "
+               "argmax_avx2 is never dispatched here and cannot be tested\n");
+        return 1;
+    }
+
     /* Case 1: max at 8, NaN in same lane at 16, non-NaN at 24. */
     {
         f32 a[32];

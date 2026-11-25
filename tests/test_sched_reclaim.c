@@ -135,8 +135,12 @@ int main(void) {
         if (i == N_SCALE - 1u) t_last = now_ms() - t_last;
     }
     ok("first 2k and last 2k timings valid", t_first > 0.0 && t_last > 0.0);
-    /* Allow generous 3x jitter on a desktop box; O(N) leak would be ~10x+ here. */
-    ok("last 2k requests not O(N)-slower than first 2k", t_last < t_first * 3.0 + 5.0);
+    /* The leak this guards against measured 25 ms -> 505 ms across these two
+     * windows (20x). The bound leaves room for a preemption spike on a busy box
+     * or a sanitizer leg -- 4x plus 50 ms -- and still fails that by a wide
+     * margin (2026-11-25 audit, G-14: 3x + 5 ms against ~1 ms windows was one
+     * scheduler hiccup away from a false red). */
+    ok("last 2k requests not O(N)-slower than first 2k", t_last < t_first * 4.0 + 50.0);
     ok("oldest distinct id evicted from bounded tombstones", !sched_known(s, 1000ull));
     ok("newest distinct id still known in tombstones",
        sched_known(s, 1000ull + N_SCALE - 1u));
