@@ -552,12 +552,45 @@ i64 json_escape(const char* in, size_t len, char* out, size_t cap) {
                 if (w < cap) out[w] = esc[j];
                 w++;
             }
-        } else {
-            /* Everything else, RAW UTF-8 included: it is already legal inside a
-             * JSON string, and \u-escaping it would triple the size of every
-             * non-English response for nothing. */
+        } else if (c < 0x80) {
             if (w < cap) out[w] = (char)c;
             w++;
+        } else {
+            /* Validate UTF-8 sequence; substitute U+FFFD for invalid bytes so
+             * emitted JSON is always valid UTF-8 (audit E-027). */
+            size_t seq_len = 0;
+            u32 cp = 0;
+            if ((c & 0xE0) == 0xC0 && k + 1 < len &&
+                ((u8)in[k + 1] & 0xC0) == 0x80) {
+                cp = ((u32)(c & 0x1F) << 6) | ((u8)in[k + 1] & 0x3F);
+                if (cp >= 0x80u) seq_len = 2;
+            } else if ((c & 0xF0) == 0xE0 && k + 2 < len &&
+                       ((u8)in[k + 1] & 0xC0) == 0x80 &&
+                       ((u8)in[k + 2] & 0xC0) == 0x80) {
+                cp = ((u32)(c & 0x0F) << 12) | (((u32)(u8)in[k + 1] & 0x3F) << 6) |
+                     ((u8)in[k + 2] & 0x3F);
+                if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) seq_len = 3;
+            } else if ((c & 0xF8) == 0xF0 && k + 3 < len &&
+                       ((u8)in[k + 1] & 0xC0) == 0x80 &&
+                       ((u8)in[k + 2] & 0xC0) == 0x80 &&
+                       ((u8)in[k + 3] & 0xC0) == 0x80) {
+                cp = ((u32)(c & 0x07) << 18) | (((u32)(u8)in[k + 1] & 0x3F) << 12) |
+                     (((u32)(u8)in[k + 2] & 0x3F) << 6) | ((u8)in[k + 3] & 0x3F);
+                if (cp >= 0x10000u && cp <= 0x10FFFFu) seq_len = 4;
+            }
+            if (seq_len > 0) {
+                for (size_t j = 0; j < seq_len; j++) {
+                    if (w < cap) out[w] = in[k + j];
+                    w++;
+                }
+                k += seq_len - 1;
+            } else {
+                static const char FFFD[3] = {(char)0xEF, (char)0xBF, (char)0xBD};
+                for (int j = 0; j < 3; j++) {
+                    if (w < cap) out[w] = FFFD[j];
+                    w++;
+                }
+            }
         }
     }
     return (i64)w;

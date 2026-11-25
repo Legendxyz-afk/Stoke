@@ -231,6 +231,24 @@ i64 net_recv(NetSock s, void* buf, size_t cap) {
     }
 }
 
+int net_peek_closed(NetSock s) {
+    char b;
+    for (;;) {
+        int n = recv(SOCKH(s), &b, 1, MSG_PEEK);
+        if (n > 0) return 0;
+        if (n == 0) return 1;
+#ifdef _WIN32
+        int e = WSAGetLastError();
+        if (e == WSAEINTR) continue;
+        if (e == WSAEWOULDBLOCK) return 0;
+#else
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+#endif
+        return 1;
+    }
+}
+
 /* ⚠⚠ MSG_NOSIGNAL, AND IT IS NOT A TIDINESS FLAG -- WITHOUT IT THIS SERVER DIES.
  * On POSIX, writing to a socket whose peer has closed raises SIGPIPE, whose
  * DEFAULT DISPOSITION IS TO TERMINATE THE PROCESS. A client that disconnects

@@ -72,6 +72,10 @@ u16 net_port_of(NetSock s);
  * signal is not news to a server loop. */
 i64 net_recv(NetSock s, void* buf, size_t cap);
 
+/* Non-blocking peek: returns 1 if the peer has closed/reset the connection,
+ * 0 if alive (data available or would block). */
+int net_peek_closed(NetSock s);
+
 /* Writes as much as the socket will take right now. Same return convention;
  * a partial write is a positive count, not an error. */
 i64 net_send(NetSock s, const void* buf, size_t len);

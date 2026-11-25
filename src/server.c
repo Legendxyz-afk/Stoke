@@ -904,7 +904,13 @@ static int parse_body(Server* sv, Conn* c, const HttpRequest* r, JsonDoc* d,
 
     const JsonNode* stream = json_member(d, body, root, "stream");
     *want_stream           = 0;
-    if (stream) json_bool(body, stream, want_stream);
+    if (stream && stream->type != JSON_NULL) {
+        if (json_bool(body, stream, want_stream) != 0) {
+            respond_error(c, 400, "invalid_request_error",
+                          "'stream' must be a boolean");
+            return -1;
+        }
+    }
 
     /* ⚠ stream_options IS READ EVEN WHEN stream IS FALSE, and then ignored.
      * The alternative -- refusing the combination -- is a 400 for a request
@@ -912,9 +918,20 @@ static int parse_body(Server* sv, Conn* c, const HttpRequest* r, JsonDoc* d,
      * set. A non-streamed response carries usage unconditionally anyway. */
     *want_usage           = 0;
     const JsonNode* sopts = json_member(d, body, root, "stream_options");
-    if (sopts && sopts->type == JSON_OBJ) {
+    if (sopts && sopts->type != JSON_NULL) {
+        if (sopts->type != JSON_OBJ) {
+            respond_error(c, 400, "invalid_request_error",
+                          "'stream_options' must be an object");
+            return -1;
+        }
         const JsonNode* iu = json_member(d, body, sopts, "include_usage");
-        if (iu) json_bool(body, iu, want_usage);
+        if (iu && iu->type != JSON_NULL) {
+            if (json_bool(body, iu, want_usage) != 0) {
+                respond_error(c, 400, "invalid_request_error",
+                              "'stream_options.include_usage' must be a boolean");
+                return -1;
+            }
+        }
     }
 
     const JsonNode* model = json_member(d, body, root, "model");
@@ -1112,14 +1129,25 @@ static int parse_body(Server* sv, Conn* c, const HttpRequest* r, JsonDoc* d,
         }
     }
 
-    *max_tokens        = DEFAULT_MAX_TOKENS;
-    const JsonNode* mt = json_member(d, body, root, "max_tokens");
-    if (mt) {
+    *max_tokens         = DEFAULT_MAX_TOKENS;
+    const JsonNode* mt  = json_member(d, body, root, "max_tokens");
+    const char*     mtn = "max_tokens";
+    if (!mt || mt->type == JSON_NULL) {
+        const JsonNode* mct = json_member(d, body, root, "max_completion_tokens");
+        if (mct && mct->type != JSON_NULL) {
+            mt  = mct;
+            mtn = "max_completion_tokens";
+        }
+    }
+    if (mt && mt->type != JSON_NULL) {
         double v;
-        if (json_number(body, mt, &v) != 0 || v < 1 || v > (double)sv->max_ctx) {
-            respond_error(c, 400, "invalid_request_error",
-                          "'max_tokens' must be a number between 1 and the "
-                          "context length");
+        if (json_number(body, mt, &v) != 0 ||
+            v < 1 || v > (double)sv->max_ctx || (double)(uint32_t)v != v) {
+            char msg[160];
+            snprintf(msg, sizeof msg,
+                     "'%s' must be a whole number between 1 and the context length",
+                     mtn);
+            respond_error(c, 400, "invalid_request_error", msg);
             return -1;
         }
         *max_tokens = (uint32_t)v;
@@ -2035,17 +2063,23 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
             if (c->state == CONN_FREE) continue;
             if (c->state == CONN_GEN) {
                 generating = 1;
-                continue; /* nothing to do on its socket until it finishes */
+                w[n].s          = c->s;
+                w[n].want_read  = 1;
+                w[n].want_write = 0;
+                w[n].can_read = w[n].can_write = 0;
+                wconn[n]        = i;
+                n++;
+                continue;
             }
             if (c->state == CONN_STREAM) {
-                /* ▶ A STREAM IS BOTH AT ONCE, which is the whole reason it
-                 * needed a state of its own. It is still generating -- so the
-                 * timeout below must stay at 0 for it -- AND it has bytes for
-                 * a socket that may not be ready. With nothing queued there is
-                 * nothing to wait on, so it takes no slot in the set and the
-                 * engine simply steps again. */
                 if (!c->stream_done) generating = 1;
-                if (c->out_sent >= c->out.len) continue;
+                w[n].s          = c->s;
+                w[n].want_read  = 1;
+                w[n].want_write = (c->out_sent < c->out.len);
+                w[n].can_read = w[n].can_write = 0;
+                wconn[n]        = i;
+                n++;
+                continue;
             }
             w[n].s          = c->s;
             w[n].want_read  = (c->state == CONN_READ);
@@ -2101,7 +2135,13 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
             if (wconn[k] < 0) continue; /* the listener, handled above */
             Conn*    c = &sv.conns[wconn[k]];
             NetWait* e = &w[k];
-            if (c->state == CONN_FREE || c->state == CONN_GEN) continue;
+            if (c->state == CONN_FREE) continue;
+            if ((c->state == CONN_GEN || c->state == CONN_STREAM) &&
+                e->can_read && net_peek_closed(c->s)) {
+                conn_close(&sv, c);
+                continue;
+            }
+            if (c->state == CONN_GEN) continue;
             if (c->state == CONN_READ && e->can_read) service_read(&sv, c);
             /* Re-checked, not else-if: service_read may have moved this
              * connection to CONN_WRITE with a complete response already built,

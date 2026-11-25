@@ -359,7 +359,7 @@ TEST(reject_malformed_numbers) {
  * ===========================================================================
  */
 
-static char g_deep[8192];
+static char g_deep[JSON_MAX_NODES * 2 + 16];
 
 TEST(nesting_deeper_than_the_cap_is_refused_not_recursed) {
     /* Without a depth cap this is a stack overflow, which is a crash a client
@@ -552,4 +552,25 @@ TEST(utf8_prefix_does_not_look_back_past_a_full_sequence) {
  * it can never become complete and must not hold the stream. */
 TEST(utf8_prefix_passes_an_impossible_byte_through) {
     ASSERT_EQ_I64(upfx(S("a\xff")), 2);
+}
+
+TEST(escape_substitutes_fffd_for_invalid_utf8_and_preserves_valid) {
+    char out[64];
+    /* Valid 2-byte (é = \xc3\xa9) + lone lead \xc3 followed by 'x' -> U+FFFD + 'x'. */
+    i64 n = json_escape("\xc3\xa9\xc3x", 4, out, sizeof out);
+    ASSERT_EQ_I64(n, 6);
+    ASSERT_TRUE(memcmp(out, "\xc3\xa9\xef\xbf\xbdx", 6) == 0);
+}
+
+TEST(more_than_512_nodes_accepted_up_to_cap) {
+    size_t n = 0;
+    g_deep[n++] = '[';
+    for (size_t i = 0; i < 1000; i++) {
+        g_deep[n++] = '1';
+        g_deep[n++] = ',';
+    }
+    g_deep[n - 1] = ']';
+    JsonDoc   d;
+    JsonError e;
+    ASSERT_EQ_I64(parse(g_deep, n, &d, &e), 0);
 }

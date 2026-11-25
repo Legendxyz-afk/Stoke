@@ -26,10 +26,9 @@
 
 #include "common.h"
 
-/* Sized for a chat-completions body: a few hundred nodes covers a long
- * conversation, and anything past it is refused with `too-many-nodes` rather
- * than allocated for. */
-#define JSON_MAX_NODES 512
+/* Sized for a long chat-completions body (~1,360 messages); anything past it
+ * is refused with `too-many-nodes` rather than heap-allocated (audit E-026). */
+#define JSON_MAX_NODES 4096
 
 /* Recursion depth. The parser is recursive descent, so this is the stack
  * bound, and it is checked BEFORE descending rather than after. */
