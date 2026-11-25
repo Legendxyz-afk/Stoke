@@ -458,14 +458,14 @@ SchedSubmitStatus sched_submit_ex(Sched* s, const SchedRequest* req) {
      * unpolled or tombstoned) is reclaimed and may be reused (audit E-002). */
     pthread_mutex_lock(&s->mu);
     Req* existing = find(s, req->id);
-    if (existing) {
-        if (existing->state != SCHED_FINISHED) {
-            pthread_mutex_unlock(&s->mu);
-            return SCHED_SUBMIT_DUPLICATE_ID;
-        }
-        table_remove(s, existing);
-        req_free(existing);
+    if (existing && existing->state != SCHED_FINISHED) {
+        pthread_mutex_unlock(&s->mu);
+        return SCHED_SUBMIT_DUPLICATE_ID;
     }
+    /* ⚠ A FINISHED predecessor is freed only once this submit cannot fail any
+     * more (below the queue check and the allocations): freeing it first meant
+     * a refused or out-of-memory resubmit destroyed its undrained output and
+     * its finish for nothing (2026-11-25 audit, G-11). */
     for (Req* q = s->submitted; q; q = q->all_next) {
         if (q->spec.id == req->id) {
             pthread_mutex_unlock(&s->mu);
@@ -489,6 +489,10 @@ SchedSubmitStatus sched_submit_ex(Sched* s, const SchedRequest* req) {
         pthread_mutex_unlock(&s->mu);
         return SCHED_SUBMIT_OOM;
     }
+    if (existing) {
+        table_remove(s, existing);
+        req_free(existing);
+    }
     tomb_remove(s, req->id);
     r->all_next = s->submitted;
     s->submitted = r;
@@ -501,8 +505,9 @@ bool sched_submit(Sched* s, const SchedRequest* req) {
 }
 
 bool sched_cancel(Sched* s, u64 id) {
-    /* Under the lock for its WHOLE body: find() walks s->all, which the step
-     * thread prepends to, and `cancel` is read by retire_cancelled there. */
+    /* Under the lock for its WHOLE body: find() reads the id table, which the step
+     * thread inserts into and a poll removes from, and `cancel` is read by
+     * retire_cancelled there. */
     pthread_mutex_lock(&s->mu);
     Req* r = find(s, id);
     if (r && r->state != SCHED_FINISHED) {
@@ -544,9 +549,13 @@ static void drain_submits(Sched* s) {
 }
 
 /* Frees a request's blocks and takes it out of every schedulable list. The
- * request object itself survives until sched_close so a late sched_poll can
- * still read its finish reason and drain its ring (S8's "teardown frees every
- * block" is about BLOCKS, not about forgetting the request existed). */
+ * request object itself survives until a poll has drained its ring AND
+ * reported its finish (sched_poll then reclaims it into a tombstone) or its id
+ * is resubmitted -- so a late sched_poll can still drain it and read its
+ * finish reason (S8's "teardown frees every block" is about BLOCKS, not about
+ * forgetting the request existed). A request nobody polls is never freed: a
+ * caller that cancels and walks away must still poll it to its finish (the
+ * server does, see its orphan table). */
 static void retire(Sched* s, Req* r, SchedFinish why) {
     if (r->state == SCHED_RUNNING) running_remove(s, r);
     else if (r->state == SCHED_PREFILLING) s->prefilling = NULL;
@@ -655,7 +664,14 @@ static void preempt(Sched* s, Req* victim) {
  * every decode row, so nothing references its handle yet. That is S5's rule
  * ("a chunk co-runs, it never displaces a decode") applied to blocks rather
  * than to step slots -- a chunk that would starve a runnable decode gives way,
- * which is the same principle and not a new one. */
+ * which is the same principle and not a new one.
+ *
+ * ⚠ THE PREFILL IS NOT ALWAYS THE YOUNGEST REQUEST. A preempted request REPLAYS
+ * through the prefill slot, so the prefill that yields here can be OLDER than
+ * the decode asking for the block -- outside preempt()'s "the oldest request is
+ * never chosen". It does not livelock: the replay goes back to the FRONT of
+ * WAITING, and the younger decode it gave way to finishes or is itself
+ * preempted (2026-11-25 audit, G-10). */
 static bool preempt_for(Sched* s, const Req* r) {
     Req* victim = NULL;
     for (Req* q = s->running_head; q; q = q->next) {
@@ -813,10 +829,12 @@ static bool back_prefill_row(Sched* s, Req* r, u32 pos) {
  * ⚠ WHAT MAY HAPPEN IN THE GAP, and why it is safe: another thread can only
  * submit (which appends to the submit queue, drained next step), cancel (which
  * sets a flag honoured by retire_cancelled next step -- the documented "takes
- * effect at the next step boundary"), or poll (which reads). None of them frees
- * a Req -- retire deliberately keeps it until sched_close -- and none touches
- * s->row_*, so the rows in flight stay valid across the gap. `pf` is captured
- * before the gap and only this thread writes s->prefilling. */
+ * effect at the next step boundary"), or poll (which reads). A poll, or a
+ * resubmit of the same id, can FREE a request since E-001 -- but only a
+ * FINISHED one, and only this thread retires, so no request that has a row in
+ * flight can be freed in the gap. None of them touches s->row_*, so the rows
+ * stay valid across it. `pf` is captured before the gap and only this thread
+ * writes s->prefilling. */
 u32 sched_step(Sched* s) {
     pthread_mutex_lock(&s->mu);
     drain_submits(s);
