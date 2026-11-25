@@ -518,6 +518,15 @@ static u32 req_u32(GgufFile* f, const char* key) {
     return (u32)v;
 }
 
+static u32 opt_u32(GgufFile* f, const char* key, u32 def) {
+    i64 v = gguf_meta_i64_or(f, key, (i64)def);
+    if (v < 0 || v > (i64)UINT32_MAX) {
+        fatal("model: config key '%s' value %lld is out of u32 range", key,
+              (long long)v);
+    }
+    return (u32)v;
+}
+
 static f32 req_f32(GgufFile* f, const char* key) {
     return gguf_meta_f32(f, key); /* fatals on missing key / non-FLOAT32 type */
 }
@@ -762,10 +771,16 @@ model_open_impl(GgufFile* f, const char* path, Model** m_out) {
         req_u32(f, arch_key(kb, sizeof kb, arch, "attention.head_count"));
     u32 n_head_kv =
         req_u32(f, arch_key(kb, sizeof kb, arch, "attention.head_count_kv"));
+    u32 default_hd = (n_head > 0) ? (n_embd / n_head) : 0u;
     u32 head_dim =
-        req_u32(f, arch_key(kb, sizeof kb, arch, "attention.key_length"));
+        opt_u32(f, arch_key(kb, sizeof kb, arch, "attention.key_length"),
+                default_hd);
     u32 value_len =
-        req_u32(f, arch_key(kb, sizeof kb, arch, "attention.value_length"));
+        opt_u32(f, arch_key(kb, sizeof kb, arch, "attention.value_length"),
+                default_hd);
+    u32 rope_dim =
+        opt_u32(f, arch_key(kb, sizeof kb, arch, "rope.dimension_count"),
+                head_dim);
     f32 freq_base = req_f32(f, arch_key(kb, sizeof kb, arch, "rope.freq_base"));
     f32 eps = req_f32(
         f, arch_key(kb, sizeof kb, arch, "attention.layer_norm_rms_epsilon"));
@@ -775,6 +790,11 @@ model_open_impl(GgufFile* f, const char* path, Model** m_out) {
         fatal("model: '%s' -- one of block_count/embedding_length/"
               "feed_forward_length/head_count/head_count_kv/key_length is 0",
               path);
+    }
+    if (rope_dim != head_dim) {
+        fatal("model: '%s' -- %s.rope.dimension_count=%u != head_dim=%u "
+              "(partial RoPE is not supported)",
+              path, arch, rope_dim, head_dim);
     }
     if (ctx_len <= 0) {
         fatal("model: '%s' -- %s.context_length=%lld must be positive",

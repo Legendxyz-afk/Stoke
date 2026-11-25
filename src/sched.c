@@ -395,7 +395,11 @@ Sched* sched_open(KvStore* store, u32 max_ctx, const SchedHost* host,
     s->n_buckets = 64u;
     s->buckets = (Req**)xcalloc(s->n_buckets, sizeof(Req*));
     for (u32 i = 0; i < SCHED_TOMBSTONE_HASH; i++) s->tomb_hash[i] = -1;
-    pthread_mutex_init(&s->mu, NULL);
+    if (pthread_mutex_init(&s->mu, NULL) != 0) {
+        free(s->buckets);
+        free(s);
+        fatal("sched_open: pthread_mutex_init failed");
+    }
     return s;
 }
 

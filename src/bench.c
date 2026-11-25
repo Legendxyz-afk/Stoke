@@ -1231,6 +1231,7 @@ static void batch_cell(const GgufTensor* w, const char* label, u32 n_seq,
 
 void bench_matvec_batch(const char* model_path, u32 cycles, u32 max_seqs,
                         const char* only, const char* seqs_list, int pad_ab) {
+    pool_prefer_performance_here();
     g_pad_ab = pad_ab;
     if (cycles == 0u) cycles = 8u;
     if (max_seqs == 0u || max_seqs > KERNELS_BATCH_TILE) {

@@ -257,6 +257,10 @@ bool bp_seq_ensure(BlockPool* bp, BpSeq* seq, u32 n_tokens) {
     if (n_tokens <= seq->len) return true;
     u32 need = blocks_for(n_tokens);
     if (need > seq->cap_blocks) return false;
+    /* Decide refusal before any mutation (audit E-011). */
+    if (need > seq->nblocks && (need - seq->nblocks) > bp_free_count(bp)) {
+        return false;
+    }
 
     while (seq->nblocks < need) {
         u32 nb = block_alloc(bp);

@@ -248,7 +248,12 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
         }
 
         u32 ctx_blocks  = kv_blocks_for_ctx(ctx);
-        u32 pool_blocks = max_seqs * ctx_blocks;
+        u64 pool_blocks64 = (u64)max_seqs * (u64)ctx_blocks;
+        if (pool_blocks64 > (u64)UINT32_MAX) {
+            fatal("stoke_open: max_seqs (%u) * ctx_blocks (%u) overflows u32",
+                  max_seqs, ctx_blocks);
+        }
+        u32 pool_blocks = (u32)pool_blocks64;
         /* Ensure even max_seqs=1 can clear SCHED_W_FLOOR for any valid prompt
          * up to ctx - max_tokens (audit E-003). */
         if (pool_blocks < ctx_blocks + SCHED_W_FLOOR) {
@@ -280,7 +285,9 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
         }
         e->sample_scratch.v   = (f32*)xcalloc(e->n_vocab, sizeof(f32));
         e->sample_scratch.idx = (u32*)xcalloc(e->n_vocab, sizeof(u32));
-        pthread_mutex_init(&e->pend_mu, NULL);
+        if (pthread_mutex_init(&e->pend_mu, NULL) != 0) {
+            fatal("stoke_open: pthread_mutex_init failed");
+        }
 
 #ifdef STOKE_MUT_WIDEN_SUBMIT_WINDOW
         fprintf(stderr, "stoke: MUTANT src/stoke.c -- STOKE_MUT_WIDEN_SUBMIT_WINDOW "
@@ -892,7 +899,8 @@ int32_t stoke_apply_chat_template(const stoke_engine* e,
     if (!tok_has_chatml(e->tok) && !tok_has_llama3_header(e->tok)) {
         return fail(STOKE_ERR_NO_TEMPLATE,
                     "stoke_apply_chat_template: this model's vocab has no "
-                    "'<|im_start|>'/'<|im_end|>' specials");
+                    "ChatML ('<|im_start|>'/'<|im_end|>') or Llama-3 "
+                    "('<|start_header_id|>') specials");
     }
 
     int64_t bound = stoke_chat_template_bound(msgs, n);
