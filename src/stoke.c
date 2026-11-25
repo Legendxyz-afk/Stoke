@@ -210,8 +210,9 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
     Model* volatile     model = NULL;
     KvStore* volatile   store = NULL;
     ServeHost* volatile host  = NULL;
-    Sched* volatile     sched = NULL;
-    stoke_engine* volatile e  = NULL;
+    Sched* volatile     sched     = NULL;
+    stoke_engine* volatile e      = NULL;
+    volatile int        pool_held = 0;
 
     StokeTrap trap;
     stoke_trap_push(&trap);
@@ -231,7 +232,8 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
 
         /* Same order main.c uses for `bench --serve`, deliberately: this is a
          * second caller of a stack that is already gated, not a new one. */
-        pool_start(n_threads);
+        pool_acquire(n_threads);
+        pool_held = 1;
         gf    = gguf_open(gguf_path);
         tok   = tok_from_gguf(gf);
         model = model_open(gguf_path);
@@ -298,6 +300,7 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
     if (model) model_close((Model*)model);
     if (tok)   tok_free((Tok*)tok);
     if (gf)    gguf_close((GgufFile*)gf);
+    if (pool_held) pool_release();
     if (e)     free((void*)e);
     return NULL;
 }
@@ -319,6 +322,7 @@ void stoke_close(stoke_engine* e) {
     model_close(e->model);
     tok_free(e->tok);
     gguf_close(e->gf);
+    pool_release();
     free(e);
 }
 

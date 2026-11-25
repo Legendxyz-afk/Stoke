@@ -94,6 +94,13 @@ void pool_start(u32 n_threads);
 /* Stops all workers and joins them. Safe to call when not started. */
 void pool_stop(void);
 
+/* Reference-counted lifecycle for library callers (stoke_open / stoke_close):
+ * first acquire starts the pool, subsequent acquires keep the running pool
+ * intact without tearing it down under another engine, and the last release
+ * stops it (audit E-009). */
+void pool_acquire(u32 n_threads);
+void pool_release(void);
+
 /* Opts the CALLING thread out of Windows EcoQoS -- "this is performance work,
  * do not park it on an efficiency core". A no-op off Windows and best-effort on
  * it (see pool.c). `pool_start` already does this for the dispatching thread

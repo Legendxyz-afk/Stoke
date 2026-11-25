@@ -59,8 +59,12 @@ u32 pool_worker_index(void) { return g_worker_idx; }
 static pthread_t* g_threads;
 static u32 g_n_threads = 1u;      /* total, including the caller */
 static int g_started;
+static u32 g_refcount = 0u;
 
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Lock order: g_life_mu -> g_dispatch_mu -> g_mu. */
+static pthread_mutex_t g_life_mu     = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_mu          = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wake = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_done = PTHREAD_COND_INITIALIZER;
 
@@ -484,8 +488,28 @@ static void* worker_main(void* arg) {
     }
 }
 
-void pool_start(u32 n_threads) {
-    if (g_started) pool_stop();
+static void pool_stop_locked(void) {
+    if (!g_started) return;
+    pthread_mutex_lock(&g_dispatch_mu);
+    if (g_threads != NULL) {
+        pthread_mutex_lock(&g_mu);
+        g_quit = 1;
+        pthread_cond_broadcast(&g_wake);
+        pthread_mutex_unlock(&g_mu);
+        for (u32 i = 0; i < g_n_threads - 1u; i++) {
+            pthread_join(g_threads[i], NULL);
+        }
+        free(g_threads);
+        g_threads = NULL;
+    }
+    trace_stop(); /* after the join: every row's writer is gone */
+    g_started = 0;
+    g_n_threads = 1u;
+    pthread_mutex_unlock(&g_dispatch_mu);
+}
+
+static void pool_start_locked(u32 n_threads) {
+    if (g_started) pool_stop_locked();
     if (n_threads == 0u) n_threads = POOL_DEFAULT_THREADS;
     g_n_threads = n_threads;
     atomic_store(&g_generation, 0ull);
@@ -525,6 +549,17 @@ void pool_start(u32 n_threads) {
     for (u32 i = 0; i < helpers; i++) {
         void* idx = (void*)(uintptr_t)(i + 1u);
         if (pthread_create(&g_threads[i], NULL, worker_main, idx) != 0) {
+            /* Clean up already-created workers so a trapped failure never
+             * leaves orphan threads blocked on g_wake (audit E-017). */
+            pthread_mutex_lock(&g_mu);
+            g_quit = 1;
+            pthread_cond_broadcast(&g_wake);
+            pthread_mutex_unlock(&g_mu);
+            for (u32 j = 0; j < i; j++) pthread_join(g_threads[j], NULL);
+            free(g_threads);
+            g_threads = NULL;
+            trace_stop();
+            g_n_threads = 1u;
             fatal("pool: could not create worker thread %u of %u", i + 1u,
                   helpers);
         }
@@ -532,25 +567,44 @@ void pool_start(u32 n_threads) {
     g_started = 1;
 }
 
-void pool_stop(void) {
-    if (!g_started) return;
-    if (g_threads != NULL) {
-        pthread_mutex_lock(&g_mu);
-        g_quit = 1;
-        pthread_cond_broadcast(&g_wake);
-        pthread_mutex_unlock(&g_mu);
-        for (u32 i = 0; i < g_n_threads - 1u; i++) {
-            pthread_join(g_threads[i], NULL);
-        }
-        free(g_threads);
-        g_threads = NULL;
-    }
-    trace_stop(); /* after the join: every row's writer is gone */
-    g_started = 0;
-    g_n_threads = 1u;
+void pool_start(u32 n_threads) {
+    pthread_mutex_lock(&g_life_mu);
+    pool_start_locked(n_threads);
+    g_refcount = 1u;
+    pthread_mutex_unlock(&g_life_mu);
 }
 
-u32 pool_threads(void) { return g_started ? g_n_threads : 1u; }
+void pool_stop(void) {
+    pthread_mutex_lock(&g_life_mu);
+    pool_stop_locked();
+    g_refcount = 0u;
+    pthread_mutex_unlock(&g_life_mu);
+}
+
+void pool_acquire(u32 n_threads) {
+    pthread_mutex_lock(&g_life_mu);
+    if (g_refcount == 0u && !g_started) {
+        pool_start_locked(n_threads);
+    }
+    g_refcount++;
+    pthread_mutex_unlock(&g_life_mu);
+}
+
+void pool_release(void) {
+    pthread_mutex_lock(&g_life_mu);
+    if (g_refcount > 0u) {
+        g_refcount--;
+        if (g_refcount == 0u) pool_stop_locked();
+    }
+    pthread_mutex_unlock(&g_life_mu);
+}
+
+u32 pool_threads(void) {
+    pthread_mutex_lock(&g_life_mu);
+    u32 n = g_started ? g_n_threads : 1u;
+    pthread_mutex_unlock(&g_life_mu);
+    return n;
+}
 
 void pool_for_rows(u64 n_rows, void (*fn)(void*, u64, u64), void* ctx) {
     pool_for_units(n_rows, POOL_CHUNK_ROWS, fn, ctx);
@@ -561,12 +615,22 @@ void pool_for_units(u64 n_rows, u32 chunk, void (*fn)(void*, u64, u64),
     if (n_rows == 0) return;
     if (chunk == 0u) chunk = POOL_CHUNK_ROWS;
     u64 chunks = (n_rows + chunk - 1u) / chunk;
-    if (!g_started || g_threads == NULL || g_n_threads <= 1u ||
-        chunks < (u64)POOL_MIN_CHUNKS) {
+    if (g_worker_idx != 0u || chunks < (u64)POOL_MIN_CHUNKS) {
         fn(ctx, 0, n_rows);
         return;
     }
 
+    /* Serialize concurrent dispatches (e.g. two stoke_step() calls on
+     * different engines) so g_job/g_next_chunk/g_generation are never
+     * overwritten mid-dispatch (audit E-009). */
+    pthread_mutex_lock(&g_dispatch_mu);
+    if (!g_started || g_threads == NULL || g_n_threads <= 1u) {
+        pthread_mutex_unlock(&g_dispatch_mu);
+        fn(ctx, 0, n_rows);
+        return;
+    }
+
+    thread_prefer_performance();
     pthread_mutex_lock(&g_mu);
     g_job.fn = fn;
     g_job.ctx = ctx;
@@ -600,4 +664,5 @@ void pool_for_units(u64 n_rows, u32 chunk, void (*fn)(void*, u64, u64),
     }
     pthread_mutex_unlock(&g_mu);
     if (g_trace) trace_tick();
+    pthread_mutex_unlock(&g_dispatch_mu);
 }
