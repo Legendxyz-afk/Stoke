@@ -265,10 +265,12 @@ static u64 kv_vec_offset(Kv* kv, u32 layer, u32 kv_head, u32 pos,
     u32 blk  = bp_seq_block(kv->seq, ord);
     u32 slot = bp_block_slot(st->pool, blk);
 
-    /* [n_layer][capacity][16][n_head_kv] vectors; u64 throughout so the
-     * multiply chain cannot overflow on a larger future model. */
-    u64 vec = ((((u64)layer * st->capacity + slot) * BP_BLOCK_TOKENS + off) *
-               st->n_head_kv + kv_head);
+    /* [n_layer][capacity][n_head_kv][16] vectors so all 16 tokens of a given
+     * (layer, block, kv_head) are contiguous in memory (eliminating the 4 KB
+     * L1 cache-set aliasing stride); u64 throughout so the multiply chain
+     * cannot overflow on a larger future model. */
+    u64 vec = ((((u64)layer * st->capacity + slot) * st->n_head_kv + kv_head) *
+               BP_BLOCK_TOKENS + off);
     return vec * st->vec_bytes;
 }
 
@@ -308,6 +310,30 @@ KvSlot kv_read(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch) {
     s.k = scratch;
     s.v = scratch + st->head_dim;
     return s;
+}
+
+const f32* kv_read_k(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch) {
+    KvStore* st  = kv->store;
+    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_read_k");
+    if (st->dtype == KV_F32) return (const f32*)(const void*)(st->k + byt);
+    if (scratch == NULL) {
+        fatal("kv: kv_read_k -- a Q8 store needs a scratch buffer of "
+              "head_dim (%u) floats", st->head_dim);
+    }
+    dequant_row_q8_0(st->k + byt, st->head_dim, scratch);
+    return scratch;
+}
+
+const f32* kv_read_v(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch) {
+    KvStore* st  = kv->store;
+    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_read_v");
+    if (st->dtype == KV_F32) return (const f32*)(const void*)(st->v + byt);
+    if (scratch == NULL) {
+        fatal("kv: kv_read_v -- a Q8 store needs a scratch buffer of "
+              "head_dim (%u) floats", st->head_dim);
+    }
+    dequant_row_q8_0(st->v + byt, st->head_dim, scratch);
+    return scratch;
 }
 
 KvSlot kv_view(Kv* kv, u32 layer, u32 kv_head, u32 pos) {

@@ -1388,10 +1388,15 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
          * read is zero-copy. G%4 q-heads take the scalar remainder exactly as
          * the one-key loop below gives them, key by key in ascending j. */
         if (use_simd && kv_dtype(kvs) == KV_F32 && G >= 4u) {
+            const f32* k_blk = NULL;
             for (; j0 + 4u <= n; j0 += 4u) {
-                const f32* k4[4];
-                for (u32 kk = 0; kk < 4u; kk++)
-                    k4[kk] = kv_read(kvs, L, kvh, j0 + kk, kvbuf).k;
+                if ((j0 & 15u) == 0u) k_blk = kv_read_k(kvs, L, kvh, j0, kvbuf);
+                const f32* k4[4] = {
+                    k_blk + (u64)((j0 + 0u) & 15u) * hd,
+                    k_blk + (u64)((j0 + 1u) & 15u) * hd,
+                    k_blk + (u64)((j0 + 2u) & 15u) * hd,
+                    k_blk + (u64)((j0 + 3u) & 15u) * hd,
+                };
                 u32 g = 0;
                 for (; g + 4u <= G; g += 4u) {
                     f32 out16[16];
@@ -1434,15 +1439,9 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
         for (u32 j = j0; j < n; j++) {
 #endif
 #ifdef STOKE_MUT_ALIAS_KV
-            /* MUTANT, SPEED PROBE ONLY -- OUTPUT DELIBERATELY WRONG. Every j
-             * reads POSITION 0, so the K/V working set collapses from n*512 B
-             * to 512 B and is trivially L1-resident, while the kv_read CALL
-             * count, the arithmetic and the loop structure are untouched. It
-             * separates the two candidate bottlenecks the pass split could not:
-             * streaming K/V, versus the work done on it. */
-            const f32* kj = kv_read(kvs, L, kvh, 0u, kvbuf).k;
+            const f32* kj = kv_read_k(kvs, L, kvh, 0u, kvbuf);
 #else
-            const f32* kj = kv_read(kvs, L, kvh, j, kvbuf).k;
+            const f32* kj = kv_read_k(kvs, L, kvh, j, kvbuf);
 #endif
             u32        g = 0;
             for (; g + 4u <= G; g += 4u) {
@@ -1514,10 +1513,12 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
          * is bit-identical to eight one-key calls -- see att_accum4x8_avx2.
          * Same f32 gate as the score pass, same reason. */
         if (use_simd && kv_dtype(kvs) == KV_F32 && G >= 4u) {
+            const f32* v_blk = NULL;
             for (; jv0 + 8u <= n; jv0 += 8u) {
+                if ((jv0 & 15u) == 0u) v_blk = kv_read_v(kvs, L, kvh, jv0, kvbuf);
                 const f32* v8[8];
                 for (u32 kk = 0; kk < 8u; kk++)
-                    v8[kk] = kv_read(kvs, L, kvh, jv0 + kk, kvbuf).v;
+                    v8[kk] = v_blk + (u64)((jv0 + kk) & 15u) * hd;
                 u32 g = 0;
                 for (; g + 4u <= G; g += 4u) {
                     f32 w32[32];
@@ -1544,7 +1545,7 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
 #endif
 
 #ifdef STOKE_MUT_HOIST_KV
-        const f32* vhoist = kv_read(kvs, L, kvh, 0u, kvbuf).v;
+        const f32* vhoist = kv_read_v(kvs, L, kvh, 0u, kvbuf);
 #endif
         /* ---- value pass: V[j] fetched once, accumulated into all G outputs.
          * Ordered j-outer/g-inner so each output's adds still arrive in
@@ -1566,9 +1567,9 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
              * TRAFFIC, so the pair separates the two. */
             const f32* vj = vhoist;
 #elif defined(STOKE_MUT_ALIAS_KV)
-            const f32* vj = kv_read(kvs, L, kvh, 0u, kvbuf).v;
+            const f32* vj = kv_read_v(kvs, L, kvh, 0u, kvbuf);
 #else
-            const f32* vj = kv_read(kvs, L, kvh, j, kvbuf).v;
+            const f32* vj = kv_read_v(kvs, L, kvh, j, kvbuf);
 #endif
             u32 g = 0;
             /* Four outputs per call so the call cost stays under a tenth of the

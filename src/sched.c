@@ -1024,22 +1024,40 @@ void sched_stats(const Sched* s, SchedStats* out) {
 }
 
 u64 sched_oldest_waiting(const Sched* s, bool* ok) {
-    if (!s->waiting_head) { if (ok) *ok = false; return 0; }
+    pthread_mutex_lock(&((Sched*)s)->mu);
+    if (!s->waiting_head) {
+        pthread_mutex_unlock(&((Sched*)s)->mu);
+        if (ok) *ok = false;
+        return 0;
+    }
+    u64 id = s->waiting_head->spec.id;
+    pthread_mutex_unlock(&((Sched*)s)->mu);
     if (ok) *ok = true;
-    return s->waiting_head->spec.id;
+    return id;
 }
 
 u64 sched_youngest_running(const Sched* s, bool* ok) {
+    pthread_mutex_lock(&((Sched*)s)->mu);
     const Req* y = NULL;
     for (const Req* r = s->running_head; r; r = r->next) y = r;
-    if (!y) { if (ok) *ok = false; return 0; }
+    if (!y) {
+        pthread_mutex_unlock(&((Sched*)s)->mu);
+        if (ok) *ok = false;
+        return 0;
+    }
+    u64 id = y->spec.id;
+    pthread_mutex_unlock(&((Sched*)s)->mu);
     if (ok) *ok = true;
-    return y->spec.id;
+    return id;
 }
 
 u64 sched_last_preempted(const Sched* s, bool* ok) {
-    if (ok) *ok = s->ever_preempted;
-    return s->last_preempted;
+    pthread_mutex_lock(&((Sched*)s)->mu);
+    bool had = s->ever_preempted;
+    u64  id  = s->last_preempted;
+    pthread_mutex_unlock(&((Sched*)s)->mu);
+    if (ok) *ok = had;
+    return id;
 }
 
 u32 sched_progress(const Sched* s, u64 id) {

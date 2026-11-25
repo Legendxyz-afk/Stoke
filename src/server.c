@@ -2133,36 +2133,37 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
             break;
         }
 
-        if (free_slots > 0) {
+        if (free_slots > 0 && w[0].can_read) {
             /* w[0] is the listener exactly when one was added, which is the
-             * same condition that put it there. */
-            if (w[0].can_read) {
+             * same condition that put it there. Drain all pending accepts up
+             * to free_slots so a burst does not wait one forward step per
+             * client (CRIT-7). */
+            while (free_slots > 0) {
                 NetSock cs = net_accept(lis);
-                if (cs != NET_INVALID_SOCK) {
-                    if (net_set_nonblocking(cs) != 0) {
-                        net_close(cs);
-                    } else {
-                        net_set_nodelay(cs);
-                        if (sv.send_buffer > 0) {
-                            net_set_send_buffer(cs, sv.send_buffer);
-                        }
-                        for (int i = 0; i < MAX_CONNS; i++) {
-                            if (sv.conns[i].state != CONN_FREE) continue;
-                            Conn* c = &sv.conns[i];
-                            memset(c, 0, sizeof *c);
-                            c->s              = cs;
-                            c->state          = CONN_READ;
-                            c->keep_alive     = 1;
-                            c->last_active_ms = now_ms();
-                            cs                = NET_INVALID_SOCK;
-                            break;
-                        }
-                        /* No slot after all (a race with our own count):
-                         * refuse by closing rather than leaking the
-                         * descriptor. */
-                        net_close(cs);
-                    }
+                if (cs == NET_INVALID_SOCK) break;
+                if (net_set_nonblocking(cs) != 0) {
+                    net_close(cs);
+                    continue;
                 }
+                net_set_nodelay(cs);
+                if (sv.send_buffer > 0) {
+                    net_set_send_buffer(cs, sv.send_buffer);
+                }
+                for (int i = 0; i < MAX_CONNS; i++) {
+                    if (sv.conns[i].state != CONN_FREE) continue;
+                    Conn* c = &sv.conns[i];
+                    memset(c, 0, sizeof *c);
+                    c->s              = cs;
+                    c->state          = CONN_READ;
+                    c->keep_alive     = 1;
+                    c->last_active_ms = now_ms();
+                    cs                = NET_INVALID_SOCK;
+                    free_slots--;
+                    break;
+                }
+                /* No slot after all (a race with our own count): refuse by
+                 * closing rather than leaking the descriptor. */
+                net_close(cs);
             }
         }
         /* Driven by the wait set, not by the connection table: an entry knows

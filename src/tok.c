@@ -715,6 +715,7 @@ struct Tok {
                                   point into vocab_str, not separately
                                   owned) -- CONTROL/USER_DEFINED only */
     u32           n_specials;
+    u64           special_first_byte[4]; /* 256-bit dispatch mask for specials */
     /* [vocab_size]: 1 where tok_decode copies the vocab string AS STORED
      * (CONTROL and USER_DEFINED -- a special's text is kept literally, not
      * GPT-2-remapped, which is also what llama.cpp's token_to_piece copies).
@@ -962,6 +963,10 @@ Tok* tok_from_gguf(const GgufFile* f) {
         e->len = t->vocab_len[id];
         e->id = id;
         e->is_control = (ty == TOK_TYPE_CONTROL);
+        if (e->len > 0) {
+            u8 b0 = (u8)e->str[0];
+            t->special_first_byte[b0 >> 6] |= 1ull << (b0 & 63);
+        }
     }
     /* Shrink to the actual count -- vocab_size was a worst-case upper
      * bound (every id CONTROL/USER_DEFINED), but the real ratio is tiny
@@ -1255,6 +1260,10 @@ static void bpe_encode_fragment(const Tok* t, const u8* bytes, u64 nbytes,
 static bool specials_find_longest(const Tok* t, const char* utf8, u64 len,
                                    u64 pos, bool match_control, u32* out_id,
                                    u32* out_len) {
+    u8 b0 = (u8)utf8[pos];
+    if ((t->special_first_byte[b0 >> 6] & (1ull << (b0 & 63))) == 0) {
+        return false;
+    }
     bool matched = false;
     u32  best_len = 0;
     u32  best_id = 0;

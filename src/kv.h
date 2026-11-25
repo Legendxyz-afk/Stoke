@@ -137,9 +137,11 @@ KvDtype  kv_dtype(const Kv* kv);
  * stay valid until the next kv_read using the same scratch. `scratch` must
  * hold 2*head_dim floats: k at [0, head_dim), v at [head_dim, 2*head_dim).
  * It may be NULL only on an f32 store. */
-void   kv_write(Kv* kv, u32 layer, u32 kv_head, u32 pos, const f32* k,
-                const f32* v);
-KvSlot kv_read(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch);
+void       kv_write(Kv* kv, u32 layer, u32 kv_head, u32 pos, const f32* k,
+                    const f32* v);
+KvSlot     kv_read(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch);
+const f32* kv_read_k(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch);
+const f32* kv_read_v(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch);
 
 /* One sequence's view onto a shared store. Admission is full-reservation
  * (I8), so this returns NULL when the store cannot guarantee max_ctx -- the

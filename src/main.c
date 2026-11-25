@@ -790,6 +790,7 @@ static void cmd_run(int argc, char** argv) {
     model_close(model);
     tok_free(tok);
     free(file_buf);
+    pool_stop();
 }
 
 /* ===========================================================================
@@ -1557,6 +1558,7 @@ static void cmd_batch(int argc, char** argv) {
     for (u32 p = 0; p < n_src; p++) free(ids[p]);
     model_close(model);
     tok_free(tok);
+    pool_stop();
 }
 
 /* Checked stdout finalization before a successful exit. Every subcommand
