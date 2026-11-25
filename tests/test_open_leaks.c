@@ -10,6 +10,8 @@
 
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -80,6 +82,30 @@ int main(void) {
     }
     ok("tmp3 is not locked after trapped model_open failure",
        DeleteFileA(tmp3) != 0);
+
+    /* 4. Fail in model_open's env parsing (2026-11-25 audit, G-12): a refused
+     *    STOKE_PREFILL_CHUNK used to fatal() before model_open_gguf armed its
+     *    trap, with the GgufFile already handed over and owned by nobody, so
+     *    the mapping leaked and the file stayed locked. 7 is refused: not 1
+     *    and not a multiple of the KV block size. */
+    const char* tmp4 = "build/win/test_leak_env.gguf";
+    ok("copy tmp4", CopyFileA("tests/data/valid_minimal.gguf", tmp4, FALSE) != 0);
+    _putenv_s("STOKE_PREFILL_CHUNK", "7");
+    {
+        StokeTrap trap;
+        stoke_trap_push(&trap);
+        if (STOKE_TRAP_ARMED(trap)) {
+            model_open(tmp4);
+            stoke_trap_pop(&trap);
+            ok("model_open should have trapped on STOKE_PREFILL_CHUNK=7", false);
+        } else {
+            ok("model_open trapped on STOKE_PREFILL_CHUNK=7",
+               strstr(stoke_errmsg, "STOKE_PREFILL_CHUNK") != NULL);
+        }
+    }
+    _putenv_s("STOKE_PREFILL_CHUNK", "");
+    ok("tmp4 is not locked after the env refusal",
+       DeleteFileA(tmp4) != 0);
 #else
     printf("test_open_leaks: non-Windows skip handle lock check\n");
     ok("non-windows placeholder", true);

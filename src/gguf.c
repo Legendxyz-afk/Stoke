@@ -744,9 +744,9 @@ static void parse_tensor_info(const u8* base, u64 size, u64* cur,
 
 static GgufFile* __attribute__((noinline))
 gguf_open_impl(const char* path, MappedFile* mf_out,
-               GgufKv** kvs_out, u64* kv_cnt_out,
-               GgufTensor** ten_out, u64* ten_cnt_out,
-               GgufFile** f_out) {
+               GgufKv* volatile* kvs_out, volatile u64* kv_cnt_out,
+               GgufTensor* volatile* ten_out, volatile u64* ten_cnt_out,
+               GgufFile* volatile* f_out) {
     MappedFile mf = *mf_out;
     const u8* base = mf.base;
     u64       size = mf.size;
@@ -754,6 +754,16 @@ gguf_open_impl(const char* path, MappedFile* mf_out,
     u64 kv_count = rd_u64(base, size, 16);
 
     u64 cur = 24;
+    /* Conservative plausibility pre-checks against the whole remaining
+     * file: the KV section and tensor_info section together can consume
+     * at most size-24 bytes, so bounding each count against that whole
+     * remainder never rejects a valid file, while rejecting any count
+     * that's flatly impossible before we allocate or loop on it. Minimums:
+     * a KV needs >= 8 (key_len) + 0 (key) + 4
+     * (value_type) + 1 (smallest value, UINT8/INT8/BOOL) = 13 bytes; a
+     * tensor_info needs >= 8 (name_len) + 0 (name) + 4 (n_dims, allowing
+     * n_dims==0) + 4 (ggml_type) + 8 (offset) = 24 bytes. (Restored
+     * 2026-11-25; c403973 deleted it in the split into gguf_open_impl.) */
     require_plausible_count(kv_count, size - cur, 13, "metadata_kv_count");
     require_plausible_count(tensor_count, size - cur, 24, "tensor_count");
 
@@ -780,6 +790,12 @@ gguf_open_impl(const char* path, MappedFile* mf_out,
     f->tensor_count = tensor_count;
     *f_out = f;
 
+    /* general.alignment: UINT32 key, default 32 when absent. Looked up
+     * through the public _or getter -- safe here because it only reads
+     * f->kvs/f->kv_count, both already fully populated; f->tensors[*].data
+     * (not yet set) is untouched by this call. A present-but-wrong-type
+     * key still fatals through gguf_meta_i64, which is intentional (see
+     * gguf.h). */
     i64 alignment_i64 = gguf_meta_i64_or(f, "general.alignment", 32);
     if (alignment_i64 <= 0) {
         fatal("gguf: '%s' -- general.alignment must be positive, got %lld",
@@ -788,7 +804,8 @@ gguf_open_impl(const char* path, MappedFile* mf_out,
     u64 alignment = (u64)alignment_i64;
 
     u64 pad = (alignment - (cur % alignment)) % alignment;
-    u64 data_start = cur + pad;
+    u64 data_start = cur + pad; /* cur <= size already; pad < alignment, so
+                                    this cannot overflow */
     if (data_start > size) {
         fatal("gguf: '%s' -- data section start (%llu) is past end of "
               "file (size %llu) after %llu-byte alignment padding",
@@ -855,11 +872,15 @@ GgufFile* gguf_open(const char* path) {
               path, version);
     }
 
-    GgufFile*   f_own       = NULL;
-    GgufKv*     kvs_own     = NULL;
-    u64         kv_cnt_own  = 0;
-    GgufTensor* ten_own     = NULL;
-    u64         ten_cnt_own = 0;
+    /* ⚠ volatile, every one: written between the setjmp and a possible
+     * longjmp (through the impl's out-pointers) and read by the teardown
+     * after it, where C11 7.13.2.1 leaves a non-volatile one indeterminate --
+     * the rule stoke_open_abi's locals already follow (2026-11-25 audit, G-13). */
+    GgufFile* volatile   f_own       = NULL;
+    GgufKv* volatile     kvs_own     = NULL;
+    volatile u64         kv_cnt_own  = 0;
+    GgufTensor* volatile ten_own     = NULL;
+    volatile u64         ten_cnt_own = 0;
 
     StokeTrap trap;
     stoke_trap_push(&trap);
@@ -875,22 +896,24 @@ GgufFile* gguf_open(const char* path) {
     /* Trapped failure inside gguf_open: release partial allocations, handles,
      * and mapping before re-raising to the outer handler (audit E-022). */
     if (f_own) {
-        gguf_close(f_own);
+        gguf_close((GgufFile*)f_own);
     } else {
-        if (kvs_own) {
+        GgufKv*     kv_list  = (GgufKv*)kvs_own;
+        GgufTensor* ten_list = (GgufTensor*)ten_own;
+        if (kv_list) {
             for (u64 i = 0; i < kv_cnt_own; i++) {
-                free(kvs_own[i].key);
-                free(kvs_own[i].str_val);
-                free(kvs_own[i].arr_str_cache);
-                free(kvs_own[i].arr_str_blob);
+                free(kv_list[i].key);
+                free(kv_list[i].str_val);
+                free(kv_list[i].arr_str_cache);
+                free(kv_list[i].arr_str_blob);
             }
-            free(kvs_own);
+            free(kv_list);
         }
-        if (ten_own) {
+        if (ten_list) {
             for (u64 i = 0; i < ten_cnt_own; i++) {
-                free((void*)ten_own[i].name);
+                free((void*)ten_list[i].name);
             }
-            free(ten_own);
+            free(ten_list);
         }
         map_close(&mf);
     }

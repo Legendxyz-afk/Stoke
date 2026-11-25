@@ -31,6 +31,12 @@ static void ensure_x(ServeHost* h, u32 n) {
     h->xbuf = (f32*)xrealloc(h->xbuf, (size_t)n * h->n_embd * sizeof(f32));
     h->xp = (f32**)xrealloc(h->xp, (size_t)n * sizeof(f32*));
     h->cap = n;
+    /* EVERY pointer is rebuilt, not just the new ones: the realloc above may
+     * have MOVED the buffer, which leaves every previously stored row pointer
+     * dangling. Same hazard, and same answer, as model.c's scratch_n_ensure --
+     * reachable only by a batch that grows, so a fixed-width test never sees
+     * it. (Restored 2026-11-25; 4af8183 deleted it. ensure_l below has the
+     * same hazard and the same loop.) */
     for (u32 i = 0; i < n; i++) {
         h->xp[i] = h->xbuf + (size_t)i * h->n_embd;
     }

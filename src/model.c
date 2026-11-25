@@ -761,8 +761,15 @@ static void scratch_free(SeqScratch* sc) {
 }
 
 static Model* __attribute__((noinline))
-model_open_impl(GgufFile* f, const char* path, Model** m_out) {
+model_open_impl(GgufFile* f, const char* path, Model* volatile* m_out) {
     const char* arch = gguf_meta_str(f, "general.architecture");
+    /* ⚠ The ROPE TYPE is a property of the architecture and choosing wrong
+     * produces plausible-looking garbage rather than an error: llama.cpp's
+     * llama_model_rope_type() is NORM for LLM_ARCH_LLAMA and NEOX for
+     * LLM_ARCH_QWEN3 (llama-model.cpp:1329/1367 vs :1386/1439). Adding an
+     * architecture here means reading that function for it, not assuming
+     * it matches the one already implemented. (Restored 2026-11-25: c403973
+     * deleted it with the gguf_close calls it sat beside.) */
     bool is_qwen3 = (strcmp(arch, "qwen3") == 0);
     bool is_llama = (strcmp(arch, "llama") == 0);
     if (!is_qwen3 && !is_llama) {
@@ -772,6 +779,11 @@ model_open_impl(GgufFile* f, const char* path, Model** m_out) {
     }
     RopeKind rope_kind = is_llama ? ROPE_NORM : ROPE_NEOX;
 
+    /* `arch` points at kv->str_val inside `f`. This copy dates from when the
+     * failure paths closed `f` before fatal() and would have read freed
+     * memory; since c403973 model_open_gguf's trap closes it, after the
+     * message is formatted. Kept so a later early close cannot reintroduce
+     * that read. */
     char arch_own[64];
     snprintf(arch_own, sizeof arch_own, "%s", arch);
     arch = arch_own;
@@ -1019,16 +1031,22 @@ model_open_impl(GgufFile* f, const char* path, Model** m_out) {
 }
 
 Model* model_open_gguf(GgufFile* f, const char* path) {
-    att_env_init();
-    Model* m_own = NULL;
+    /* volatile for the reason gguf_open's own locals are (G-13). */
+    Model* volatile m_own = NULL;
     StokeTrap trap;
     stoke_trap_push(&trap);
     if (STOKE_TRAP_ARMED(trap)) {
+        /* INSIDE the trap: a refused STOKE_PREFILL_CHUNK (or any knob it
+         * parses) used to fatal() here with `f` owned by nobody -- stoke_open
+         * had already handed it over -- leaking the mapping and, on Windows,
+         * leaving the file undeletable: E-022's leak by another door
+         * (2026-11-25 audit, G-12). */
+        att_env_init();
         Model* m = model_open_impl(f, path, &m_own);
         stoke_trap_pop(&trap);
         return m;
     }
-    if (m_own) model_close(m_own);
+    if (m_own) model_close((Model*)m_own);
     else gguf_close(f);
     char msg[STOKE_ERRMSG_CAP];
     snprintf(msg, sizeof msg, "%s", stoke_errmsg);
@@ -1462,6 +1480,13 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
         for (u32 j = j0; j < n; j++) {
 #endif
 #ifdef STOKE_MUT_ALIAS_KV
+            /* MUTANT, SPEED PROBE ONLY -- OUTPUT DELIBERATELY WRONG. Every j
+             * reads POSITION 0, so the K/V working set collapses from n*512 B
+             * to 512 B and is trivially L1-resident, while the read CALL count,
+             * the arithmetic and the loop structure are untouched. It separates
+             * the two candidate bottlenecks the pass split could not: streaming
+             * K/V, versus the work done on it. (Restored 2026-11-25; 3a84fa9
+             * deleted it.) */
             const f32* kj = kv_read_k(kvs, L, kvh, 0u, kvbuf);
 #else
             const f32* kj = kv_read_k(kvs, L, kvh, j, kvbuf);
