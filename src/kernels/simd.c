@@ -385,15 +385,20 @@ u32 argmax_avx2(const f32* logits, u64 n) {
 
     u64    i    = 0;
     __m256 vmax = _mm256_set1_ps(logits[0]);
+    __m256 vnan = _mm256_setzero_ps();
     for (; i + 8u <= n; i += 8u) {
-        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(logits + i));
+        __m256 v = _mm256_loadu_ps(logits + i);
+        vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        vmax = _mm256_max_ps(vmax, v);
     }
+    if (_mm256_movemask_ps(vnan) != 0) return argmax(logits, n);
     __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax),
                           _mm256_extractf128_ps(vmax, 1));
     m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(1, 0, 3, 2)));
     m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(2, 3, 0, 1)));
     f32 best = _mm_cvtss_f32(m);
     for (; i < n; i++) {
+        if (isnan(logits[i])) return argmax(logits, n);
         if (logits[i] > best) best = logits[i];
     }
 
