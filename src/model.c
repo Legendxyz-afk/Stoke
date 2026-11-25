@@ -233,6 +233,9 @@ static u32 g_att_par = 1u;
 /* Attention's AVX2 kernels, on unless STOKE_ATT_SIMD=0 -- and gated at the
  * call site by kernels_cpu_has_avx_vnni() as simd.h requires. */
 static u32 g_att_simd = 1u;
+/* kv_block_tokens() - 1, set by att_env_init: the f32 attention passes walk a
+ * block from one kv_read_k / kv_read_v (2026-11-25 audit, G-07). */
+static u32 g_att_block_mask = 15u;
 
 /* KV-HEADS per claim (it was q-heads before E2 made the kv-head the unit). 1 by
  * default: the box is 6 P-cores + 4 E-cores, an E-core takes several times
@@ -378,6 +381,19 @@ static void att_env_init(void) {
     g_att_simd = env_u32("STOKE_ATT_SIMD", 1u, 0u, 1u);
     g_att_chunk = env_u32("STOKE_ATT_CHUNK", 1u, 1u, 1024u);
     g_att_min_pos = env_u32("STOKE_ATT_MIN_POS", 32u, 0u, 1u << 20);
+
+    /* The f32 attention passes walk a KV block from one read, four keys and
+     * eight values at a time (att_kvheads_run), which is only right if those
+     * groups never straddle a block: the block size must be a power of two
+     * divisible by eight. It is a compile-time constant today; checked here
+     * so a change to it fails at open, not as wrong attention. */
+    u32 bt = kv_block_tokens();
+    if (bt == 0u || (bt & (bt - 1u)) != 0u || bt % 8u != 0u) {
+        fatal("model: the KV block size %u is not a power of two divisible by "
+              "8, which attention's block walk assumes",
+              bt);
+    }
+    g_att_block_mask = bt - 1u;
 }
 
 typedef struct {
@@ -1388,14 +1404,21 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
          * read is zero-copy. G%4 q-heads take the scalar remainder exactly as
          * the one-key loop below gives them, key by key in ascending j. */
         if (use_simd && kv_dtype(kvs) == KV_F32 && G >= 4u) {
+            /* ONE kv_read_k per block, then the block's own stride: the
+             * in-block layout is kv.c's to state, not this loop's to assume
+             * (kv_pos_stride_f32, 2026-11-25 audit G-07). Groups of four
+             * never straddle a block because four divides the block size,
+             * which att_env_init() checks once. */
+            const u32  bmask = g_att_block_mask;
+            const u64  pstr  = (u64)kv_pos_stride_f32(kvs);
             const f32* k_blk = NULL;
             for (; j0 + 4u <= n; j0 += 4u) {
-                if ((j0 & 15u) == 0u) k_blk = kv_read_k(kvs, L, kvh, j0, kvbuf);
+                if ((j0 & bmask) == 0u) k_blk = kv_read_k(kvs, L, kvh, j0, kvbuf);
                 const f32* k4[4] = {
-                    k_blk + (u64)((j0 + 0u) & 15u) * hd,
-                    k_blk + (u64)((j0 + 1u) & 15u) * hd,
-                    k_blk + (u64)((j0 + 2u) & 15u) * hd,
-                    k_blk + (u64)((j0 + 3u) & 15u) * hd,
+                    k_blk + (u64)((j0 + 0u) & bmask) * pstr,
+                    k_blk + (u64)((j0 + 1u) & bmask) * pstr,
+                    k_blk + (u64)((j0 + 2u) & bmask) * pstr,
+                    k_blk + (u64)((j0 + 3u) & bmask) * pstr,
                 };
                 u32 g = 0;
                 for (; g + 4u <= G; g += 4u) {
@@ -1513,12 +1536,15 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
          * is bit-identical to eight one-key calls -- see att_accum4x8_avx2.
          * Same f32 gate as the score pass, same reason. */
         if (use_simd && kv_dtype(kvs) == KV_F32 && G >= 4u) {
+            /* Same block walk as the score pass; eight also divides the block. */
+            const u32  bmask = g_att_block_mask;
+            const u64  pstr  = (u64)kv_pos_stride_f32(kvs);
             const f32* v_blk = NULL;
             for (; jv0 + 8u <= n; jv0 += 8u) {
-                if ((jv0 & 15u) == 0u) v_blk = kv_read_v(kvs, L, kvh, jv0, kvbuf);
+                if ((jv0 & bmask) == 0u) v_blk = kv_read_v(kvs, L, kvh, jv0, kvbuf);
                 const f32* v8[8];
                 for (u32 kk = 0; kk < 8u; kk++)
-                    v8[kk] = v_blk + (u64)((jv0 + kk) & 15u) * hd;
+                    v8[kk] = v_blk + (u64)((jv0 + kk) & bmask) * pstr;
                 u32 g = 0;
                 for (; g + 4u <= G; g += 4u) {
                     f32 w32[32];

@@ -5,9 +5,14 @@
  *     backed per block, f32 or q8_0), rather than one contiguous per-sequence
  *     allocation. `kv_open_in()` / `kv_open_in_partial()` reserve or admit
  *     against the pool without per-token mallocs on the hot path.
- *   - `kv_view(kv, layer, kv_head, pos)` is the ONLY way anything outside
- *     this file computes a KV address. Attention code (model.c) calls
- *     ONLY `kv_view`.
+ *   - KV addresses are computed by kv.c only: kv_view, kv_read, kv_read_k,
+ *     kv_read_v and kv_write. The ONE layout fact a caller may rely on is
+ *     kv_pos_stride_f32(): inside one block, the vectors of consecutive
+ *     positions of one (layer, kv_head) are that many floats apart. That is
+ *     what lets attention walk a block from a single kv_read_k -- and asking
+ *     for it, rather than assuming head_dim, is what keeps a future layout
+ *     change from turning into attention silently reading other heads'
+ *     vectors (2026-11-25 audit, G-07).
  *   - Every out-of-range access (layer/kv_head/pos) is a fatal() naming
  *     which bound was violated -- no silent clamping, no UB.
  */
@@ -142,6 +147,13 @@ void       kv_write(Kv* kv, u32 layer, u32 kv_head, u32 pos, const f32* k,
 KvSlot     kv_read(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch);
 const f32* kv_read_k(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch);
 const f32* kv_read_v(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch);
+
+/* f32 store: the distance in floats between the K (or V) vectors of positions
+ * p and p+1 of one (layer, kv_head) when both lie in the same block, so that
+ * kv_read_k(..., p0, ...) + (p - p0) * kv_pos_stride_f32(kv) names position p
+ * for any p in p0's block (p0 a multiple of kv_block_tokens()). 0 on a Q8
+ * store, which has no f32 address to offset. */
+u32        kv_pos_stride_f32(const Kv* kv);
 
 /* One sequence's view onto a shared store. Admission is full-reservation
  * (I8), so this returns NULL when the store cannot guarantee max_ctx -- the

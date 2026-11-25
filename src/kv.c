@@ -49,7 +49,7 @@ struct KvStore {
      * how the two modes drift apart. */
     u64 vec_bytes;
     BlockPool* pool;
-    u8* k;   /* [n_layer][capacity][BP_BLOCK_TOKENS][n_head_kv] vectors */
+    u8* k;   /* [n_layer][capacity][n_head_kv][BP_BLOCK_TOKENS] vectors */
     u8* v;   /* same shape                                             */
 };
 
@@ -275,6 +275,14 @@ static u64 kv_vec_offset(Kv* kv, u32 layer, u32 kv_head, u32 pos,
 }
 
 KvDtype kv_dtype(const Kv* kv) { return kv->store->dtype; }
+
+/* Follows from kv_vec_offset's order: within one (layer, block, kv_head) the
+ * BP_BLOCK_TOKENS positions are consecutive vectors. If that order changes,
+ * this is the one function that has to change with it. */
+u32 kv_pos_stride_f32(const Kv* kv) {
+    if (kv->store->dtype != KV_F32) return 0u;
+    return (u32)(kv->store->vec_bytes / sizeof(f32));
+}
 
 void kv_write(Kv* kv, u32 layer, u32 kv_head, u32 pos, const f32* k,
               const f32* v) {
