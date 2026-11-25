@@ -169,6 +169,17 @@ static void thread_prefer_performance(void) {}
 
 void pool_prefer_performance_here(void) { thread_prefer_performance(); }
 
+u32 pool_cpu_count(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (u32)si.dwNumberOfProcessors : 0u;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (u32)n : 0u;
+#endif
+}
+
 /* ▶▶ THE PLACEMENT TRACE: STOKE_POOL_TRACE=<seconds>. WHERE DID THE WORK RUN?
  *
  * Every claim this file makes about the scheduler -- E-core parking, the QoS
@@ -510,7 +521,14 @@ static void pool_stop_locked(void) {
 
 static void pool_start_locked(u32 n_threads) {
     if (g_started) pool_stop_locked();
-    if (n_threads == 0u) n_threads = POOL_DEFAULT_THREADS;
+    if (n_threads == 0u) {
+        u32 cpus = pool_cpu_count();
+        n_threads = (cpus > 0u && cpus < POOL_DEFAULT_THREADS)
+                        ? cpus : POOL_DEFAULT_THREADS;
+    }
+    if (n_threads > 1024u) {
+        fatal("pool: n_threads (%u) exceeds 1024", n_threads);
+    }
     g_n_threads = n_threads;
     atomic_store(&g_generation, 0ull);
     atomic_store(&g_workers_done, 0u);

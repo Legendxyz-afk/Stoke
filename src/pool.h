@@ -91,6 +91,9 @@
  * 2026-09-15-s2-phase-screen.txt. */
 void pool_start(u32 n_threads);
 
+/* Logical CPU count reported by the OS (0 if unknown). */
+u32 pool_cpu_count(void);
+
 /* Stops all workers and joins them. Safe to call when not started. */
 void pool_stop(void);
 

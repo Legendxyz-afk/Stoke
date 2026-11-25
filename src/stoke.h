@@ -158,7 +158,7 @@ typedef struct stoke_engine stoke_engine;
  * layout crosses an ABI boundary has an implementation-defined size. */
 typedef struct {
     size_t   size;        /* = sizeof(stoke_open_opts)                       */
-    uint32_t max_ctx;     /* 0 = the model's own maximum                     */
+    uint32_t max_ctx;     /* 0 = the engine's maximum (up to 4096)           */
     uint32_t max_seqs;    /* concurrent sequences to size the pool for; 0 = 8 */
     uint32_t n_threads;   /* 0 = the engine's default                        */
     int32_t  kv_q8;       /* 0 = f32 KV (default), 1 = q8_0 KV               */

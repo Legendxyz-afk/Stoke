@@ -1,25 +1,15 @@
-/* src/kv.h -- M2 contiguous KV cache backing + the kv_view accessor.
+/* src/kv.h -- M4 paged KV cache + the kv_view accessor.
  *
- * Contract (M2 op-spec design note, docs/superpowers/design-notes/
- * 2026-07-19-m2-op-spec-and-parity-protocol.md, section 6 "kv_view
- * accessor (plan mandate)"):
- *   - One contiguous allocation per side (K, V), shape
- *     [n_layer][max_ctx][n_head_kv][head_dim], f32. Allocated once at
- *     kv_open() (the x* wrappers), never per token/position -- M2's
- *     "no malloc inside the per-token loop" rule.
- *   - kv_view(kv, layer, kv_head, pos) is the ONLY way anything outside
+ * Contract:
+ *   - Sequences draw fixed-size pages from a shared BlockPool (K and V sides
+ *     backed per block, f32 or q8_0), rather than one contiguous per-sequence
+ *     allocation. `kv_open_in()` / `kv_open_in_partial()` reserve or admit
+ *     against the pool without per-token mallocs on the hot path.
+ *   - `kv_view(kv, layer, kv_head, pos)` is the ONLY way anything outside
  *     this file computes a KV address. Attention code (model.c) calls
- *     ONLY kv_view; M4's paged block-table design replaces this file's
- *     body without touching any caller.
+ *     ONLY `kv_view`.
  *   - Every out-of-range access (layer/kv_head/pos) is a fatal() naming
  *     which bound was violated -- no silent clamping, no UB.
- *
- * Layout note: for a fixed (layer, kv_head), positions are NOT contiguous
- * in memory (the note's dimension order is [n_layer][max_ctx][n_head_kv]
- * [head_dim], i.e. max_ctx varies faster than n_head_kv) -- attention
- * still just calls kv_view once per (layer, kv_head, position) pair, so
- * this costs nothing but a multiply-add per call, and "scalar cost of the
- * call is irrelevant at M2" per the design note.
  */
 #ifndef STOKE_KV_H
 #define STOKE_KV_H

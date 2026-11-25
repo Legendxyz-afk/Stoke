@@ -29,7 +29,8 @@ than discovered later.
 |---|---|
 | Models | **Qwen3 and Llama** (`general.architecture` = `qwen3` or `llama`; anything else is refused at load). Parity against llama.cpp is gated on Qwen3-4B and Llama-3.2-3B, including a 2,900-token context and an unsloth-quantized file. |
 | Weights | F32, Q8_0, Q4_K, Q6_K (Q4_K_M files work, including their Q6_K `ffn_down`) |
-| Platforms | Linux and Windows, x86-64 with AVX2 (AVX-VNNI is detected at runtime and used when present). **macOS and ARM are untested** — the port surface is small (`simd.c` and two `__x86_64__` guards; threading is pthreads; every SIMD kernel has a tested scalar twin) and is Phase 1.5's first item. |
+| Platforms | Linux and Windows, x86-64 (AVX-VNNI is detected at runtime and used for SIMD acceleration when present; other x86-64 CPUs fall back to the scalar path). **macOS and ARM are untested** — the port surface is small (`simd.c` and two `__x86_64__` guards; threading is pthreads; every SIMD kernel has a tested scalar twin) and is Phase 1.5's first item. |
+| Context | Engine context (`--ctx` / `max_ctx`) is capped at 4,096 tokens (`STOKE_M2_MAX_CTX`) regardless of the model's metadata maximum. |
 | Throughput | **Finishes the 8/16/32-client benchmark in 0.85 / 0.83 / 0.78× the wall of llama.cpp's server** (same GGUF, same harness, same hour), first token 4.5–5× sooner, 0.71–0.75× the CPU time; **1.74× / 1.84× ollama-default** @8/@16 (the target was 2×; missed, and said so below). `docs/BENCHMARKS.md` has the method and the raw numbers. |
 | C ABI | `src/stoke.h`, **frozen at v0.** Error codes are never renumbered, struct fields are only appended, nothing is removed. |
 

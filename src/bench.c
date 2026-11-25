@@ -326,11 +326,13 @@ static void run_ref_split8(void* p) {
  * nothing binds but the load ports. This is the closest thing here to a pure
  * read-bandwidth measurement. */
 static void run_ref_xor(void* p) {
-    RefCtx*    c = (RefCtx*)p;
-    const u64* q = (const u64*)(const void*)c->buf;
-    u64        acc = 0;
+    RefCtx*   c = (RefCtx*)p;
+    const u8* q = (const u8*)c->buf;
+    u64       acc = 0;
     for (u64 i = 0; i < c->n / 2; i++) {
-        acc ^= q[i];
+        u64 v;
+        memcpy(&v, q + i * sizeof v, sizeof v);
+        acc ^= v;
     }
     g_sink_u = acc;
 }

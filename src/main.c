@@ -1,8 +1,5 @@
-/* src/main.c -- stoke CLI. Implements the `info` subcommand
- * (tests/golden_info.sh runs it) and `tokenize` (tests/tok_golden.sh runs
- * it, mirroring how tests/golden_info.sh runs `stoke info`). Later
- * milestones add run/serve/bench (see the plan's file structure note for
- * src/main.c).
+/* src/main.c -- stoke CLI: `info`, `tokenize`, `run`, `batch`, `serve`, and
+ * `bench` subcommands.
  */
 #include "common.h"
 
@@ -1004,8 +1001,8 @@ static void cmd_bench_serve(int argc, char** argv) {
         fatal("stoke bench --serve: --ctx %u too small for %u + %u", ctx,
               longest, n_gen);
     if (ctx > model_max_ctx(model))
-        fatal("stoke bench --serve: --ctx %u exceeds max_ctx %u", ctx,
-              model_max_ctx(model));
+        fatal("stoke bench --serve: --ctx %u exceeds the engine's max_ctx %u",
+              ctx, model_max_ctx(model));
 
     /* THE POOL IS SIZED AS THE STATIC BATCH PATH SIZES IT, deliberately: this
      * measurement is meant to be comparable with `stoke batch --seqs N`, and a
@@ -1466,7 +1463,7 @@ static void cmd_batch(int argc, char** argv) {
               (unsigned long long)need_ctx);
     }
     if (ctx > model_max_ctx(model)) {
-        fatal("stoke batch: --ctx %u exceeds the model's max_ctx %u", ctx,
+        fatal("stoke batch: --ctx %u exceeds the engine's max_ctx %u", ctx,
               model_max_ctx(model));
     }
 

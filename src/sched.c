@@ -373,10 +373,13 @@ Sched* sched_open(KvStore* store, u32 max_ctx, const SchedHost* host,
     {
         const char* e = getenv("STOKE_SCHED_CHUNK");
         if (e && e[0]) {
-            long v = strtol(e, NULL, 10);
-            if (v <= 0 || (u32)v % kv_block_tokens() != 0u) {
-                fatal("sched: STOKE_SCHED_CHUNK=%s -- must be positive and a "
-                      "multiple of the KV block size (%u); a chunk must end on "
+            char*              end = NULL;
+            unsigned long long v   = (e[0] >= '0' && e[0] <= '9')
+                                         ? strtoull(e, &end, 10) : 0ull;
+            if (!end || *end != '\0' || v == 0ull || v > (unsigned long long)UINT32_MAX ||
+                (v % (unsigned long long)kv_block_tokens()) != 0ull) {
+                fatal("sched: STOKE_SCHED_CHUNK=%s -- must be positive, <= UINT32_MAX, "
+                      "and a multiple of the KV block size (%u); a chunk must end on "
                       "a block boundary (S-ALIGN)",
                       e, kv_block_tokens());
             }

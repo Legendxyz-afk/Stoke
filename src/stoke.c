@@ -227,8 +227,11 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
         /* 0 = "the engine's default" (stoke.h), which depends on the shape the
          * engine is opened for: see STOKE_DEFAULT_THREADS_CONCURRENT. max_seqs
          * 0 means STOKE_DEFAULT_SEQS (8), i.e. concurrent. */
-        if (n_threads == 0u && (max_seqs == 0u || max_seqs > 1u))
-            n_threads = STOKE_DEFAULT_THREADS_CONCURRENT;
+        if (n_threads == 0u && (max_seqs == 0u || max_seqs > 1u)) {
+            u32 cpus = pool_cpu_count();
+            n_threads = (cpus > 0u && cpus < STOKE_DEFAULT_THREADS_CONCURRENT)
+                            ? cpus : STOKE_DEFAULT_THREADS_CONCURRENT;
+        }
 
         /* Same order main.c uses for `bench --serve`, deliberately: this is a
          * second caller of a stack that is already gated, not a new one. */
@@ -245,7 +248,7 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
 
         u32 ctx = want_ctx ? want_ctx : model_max_ctx(model);
         if (ctx > model_max_ctx(model)) {
-            fatal("stoke_open: max_ctx %u exceeds the model's %u", ctx,
+            fatal("stoke_open: max_ctx %u exceeds the engine's max_ctx %u", ctx,
                   model_max_ctx(model));
         }
 
@@ -722,6 +725,11 @@ stoke_status stoke_submit(stoke_engine* e, const stoke_request* req) {
 
 stoke_status stoke_step(stoke_engine* e, uint32_t* out_rows) {
     if (!e) return fail(STOKE_ERR_INVALID_ARG, "stoke_step: engine is NULL");
+    static _Thread_local int step_qos_done = 0;
+    if (!step_qos_done) {
+        pool_prefer_performance_here();
+        step_qos_done = 1;
+    }
     sample_prologue(e);
 #ifdef STOKE_MUT_WIDEN_SUBMIT_WINDOW
     /* MUTANT: the window this widens is REAL and is documented on stoke_submit
