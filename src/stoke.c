@@ -233,6 +233,14 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
                             ? cpus : STOKE_DEFAULT_THREADS_CONCURRENT;
         }
 
+        /* Refused here, before the pool is touched, so the caller gets a
+         * message that names its own field. The pool refuses it too, and is
+         * careful to do so outside its lock (G-01, 2026-11-25 audit). */
+        if (n_threads > POOL_MAX_THREADS) {
+            fatal("stoke_open: n_threads %u exceeds the maximum of %u", n_threads,
+                  POOL_MAX_THREADS);
+        }
+
         /* Same order main.c uses for `bench --serve`, deliberately: this is a
          * second caller of a stack that is already gated, not a new one. */
         pool_acquire(n_threads);

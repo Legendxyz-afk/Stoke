@@ -91,6 +91,10 @@
  * 2026-09-15-s2-phase-screen.txt. */
 void pool_start(u32 n_threads);
 
+/* The largest pool pool_start / pool_acquire accept; more is a fatal() naming
+ * the count. The CLI's --threads flags and stoke_open check against it first. */
+#define POOL_MAX_THREADS 1024u
+
 /* Logical CPU count reported by the OS (0 if unknown). */
 u32 pool_cpu_count(void);
 

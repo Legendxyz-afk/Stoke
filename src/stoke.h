@@ -21,10 +21,20 @@
  * `stoke_submit` waited forever. That is now STOKE_ERR_UNKNOWN_ID; see poll.
  *
  * ▶▶ WHAT THIS IS. stoke runs one model and schedules many concurrent requests
- * against a shared paged KV pool. The engine does not own a thread: YOU call
- * `stoke_step()` in a loop, and submit/poll/cancel from wherever you like. That
- * is deliberate -- a library that starts threads imposes its threading policy
- * on every host, and the one thing every host already has is a loop.
+ * against a shared paged KV pool. The engine does not own a SCHEDULING thread:
+ * YOU call `stoke_step()` in a loop, and submit/poll/cancel from wherever you
+ * like. That is deliberate -- a library that starts threads imposes its
+ * threading policy on every host, and the one thing every host already has is
+ * a loop.
+ *
+ * It does own COMPUTE threads: `stoke_step` splits each forward pass across a
+ * worker pool (`n_threads`; 0 picks 12 for a concurrent engine and 8 for a
+ * one-sequence one, capped at the machine's logical CPU count). The pool is
+ * one per PROCESS: the first
+ * `stoke_open` starts it with its `n_threads`, later opens share it while any
+ * engine is open (their `n_threads` is not applied), and the last
+ * `stoke_close` stops it. Engines stepped from different threads take turns
+ * inside it, one parallel operation at a time.
  *
  * ▶▶ THE SHAPE OF EVERY BUFFER HERE IS CALLER-OWNS-WITH-A-CAP. You pass a
  * pointer and a capacity; the callee never writes past `cap`. This is `tok.h`'s
@@ -160,7 +170,7 @@ typedef struct {
     size_t   size;        /* = sizeof(stoke_open_opts)                       */
     uint32_t max_ctx;     /* 0 = the engine's maximum (up to 4096)           */
     uint32_t max_seqs;    /* concurrent sequences to size the pool for; 0 = 8 */
-    uint32_t n_threads;   /* 0 = the engine's default                        */
+    uint32_t n_threads;   /* 0 = the engine's default; at most 1024          */
     int32_t  kv_q8;       /* 0 = f32 KV (default), 1 = q8_0 KV               */
     int32_t  dedup_prefix;/* 1 = share identical leading blocks between reqs  */
 } stoke_open_opts;

@@ -519,15 +519,23 @@ static void pool_stop_locked(void) {
     pthread_mutex_unlock(&g_dispatch_mu);
 }
 
-static void pool_start_locked(u32 n_threads) {
+/* ⚠ NEVER fatal() IN HERE. It runs with g_life_mu held, and under stoke_open's
+ * trap fatal() longjmps straight past the unlock: the open fails cleanly and
+ * the NEXT pool_acquire, pool_release or pool_threads() -- any later
+ * stoke_open, any stoke_close, every forward pass -- blocks forever on a mutex
+ * nobody will release (2026-11-25 audit, G-01). So a refusal is written into
+ * `err` and the caller unlocks before it raises it. Returns 0 on success. */
+static int pool_start_locked(u32 n_threads, char* err, size_t err_cap) {
     if (g_started) pool_stop_locked();
     if (n_threads == 0u) {
         u32 cpus = pool_cpu_count();
         n_threads = (cpus > 0u && cpus < POOL_DEFAULT_THREADS)
                         ? cpus : POOL_DEFAULT_THREADS;
     }
-    if (n_threads > 1024u) {
-        fatal("pool: n_threads (%u) exceeds 1024", n_threads);
+    if (n_threads > POOL_MAX_THREADS) {
+        snprintf(err, err_cap, "pool: n_threads (%u) exceeds %u", n_threads,
+                 POOL_MAX_THREADS);
+        return -1;
     }
     g_n_threads = n_threads;
     atomic_store(&g_generation, 0ull);
@@ -560,10 +568,18 @@ static void pool_start_locked(u32 n_threads) {
          * the behaviour it had before this file existed. */
         g_started = 1;
         g_threads = NULL;
-        return;
+        return 0;
     }
     u32 helpers = n_threads - 1u;
-    g_threads = (pthread_t*)xmalloc((size_t)helpers * sizeof(pthread_t));
+    /* malloc, not xmalloc: xmalloc fatal()s, and this runs under g_life_mu. */
+    g_threads = (pthread_t*)malloc((size_t)helpers * sizeof(pthread_t));
+    if (!g_threads) {
+        trace_stop();
+        g_n_threads = 1u;
+        snprintf(err, err_cap, "pool: out of memory for %u worker handles",
+                 helpers);
+        return -1;
+    }
     for (u32 i = 0; i < helpers; i++) {
         void* idx = (void*)(uintptr_t)(i + 1u);
         if (pthread_create(&g_threads[i], NULL, worker_main, idx) != 0) {
@@ -578,18 +594,22 @@ static void pool_start_locked(u32 n_threads) {
             g_threads = NULL;
             trace_stop();
             g_n_threads = 1u;
-            fatal("pool: could not create worker thread %u of %u", i + 1u,
-                  helpers);
+            snprintf(err, err_cap, "pool: could not create worker thread %u of %u",
+                     i + 1u, helpers);
+            return -1;
         }
     }
     g_started = 1;
+    return 0;
 }
 
 void pool_start(u32 n_threads) {
+    char err[128];
     pthread_mutex_lock(&g_life_mu);
-    pool_start_locked(n_threads);
-    g_refcount = 1u;
+    int rc = pool_start_locked(n_threads, err, sizeof err);
+    g_refcount = (rc == 0) ? 1u : 0u;
     pthread_mutex_unlock(&g_life_mu);
+    if (rc != 0) fatal("%s", err); /* the lock is released: see pool_start_locked */
 }
 
 void pool_stop(void) {
@@ -600,12 +620,18 @@ void pool_stop(void) {
 }
 
 void pool_acquire(u32 n_threads) {
+    char err[128];
+    int  rc = 0;
     pthread_mutex_lock(&g_life_mu);
     if (g_refcount == 0u && !g_started) {
-        pool_start_locked(n_threads);
+        rc = pool_start_locked(n_threads, err, sizeof err);
     }
-    g_refcount++;
+    if (rc == 0) g_refcount++;
     pthread_mutex_unlock(&g_life_mu);
+    /* Raised only after the unlock, and with the refcount untouched, so a
+     * trapped stoke_open (which then skips pool_release: pool_held is still 0)
+     * leaves the pool exactly as it found it. */
+    if (rc != 0) fatal("%s", err);
 }
 
 void pool_release(void) {
@@ -648,7 +674,12 @@ void pool_for_units(u64 n_rows, u32 chunk, void (*fn)(void*, u64, u64),
         return;
     }
 
-    thread_prefer_performance();
+    /* ⚠ NO thread_prefer_performance() HERE. It is a getenv, a GetModuleHandle,
+     * a GetProcAddress and a syscall, and this runs ~300 times per forward
+     * step; the QoS state it sets is per thread and sticky, so once per thread
+     * is the whole job. pool_start_locked does it for the thread that starts
+     * the pool and stoke_step for the thread that steps (2026-11-25 audit,
+     * G-02). The same rule as the spin budget above: never per dispatch. */
     pthread_mutex_lock(&g_mu);
     g_job.fn = fn;
     g_job.ctx = ctx;
