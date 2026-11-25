@@ -311,14 +311,14 @@ static Req* waiting_pop_front(Sched* s) {
 
 /* RUNNING is kept in arrival order, oldest at the head -- so "youngest" is the
  * tail and "oldest" is the head, and both of S3/S4's questions are answered by
- * a pointer instead of a scan. */
+ * a pointer instead of a scan. Insert by arrival so a preempted older request
+ * that readmits after a younger one still sits ahead of it (audit E-005). */
 static void running_push(Sched* s, Req* r) {
-    r->next = NULL;
     r->state = SCHED_RUNNING;
-    if (!s->running_head) { s->running_head = r; return; }
-    Req* p = s->running_head;
-    while (p->next) p = p->next;
-    p->next = r;
+    Req** pp = &s->running_head;
+    while (*pp && (*pp)->arrival < r->arrival) pp = &(*pp)->next;
+    r->next = *pp;
+    *pp = r;
 }
 
 static void running_remove(Sched* s, Req* r) {
@@ -606,7 +606,8 @@ static void preempt(Sched* s, Req* victim) {
     victim->target = victim->spec.n_prompt + victim->n_gen - 2u;
     if (victim->n_gen < 2u) victim->target = victim->spec.n_prompt;
 #else
-    victim->target = victim->spec.n_prompt + victim->n_gen - 1u;
+    victim->target = victim->spec.n_prompt +
+                     (victim->n_gen ? victim->n_gen - 1u : 0u);
 #endif
     if (victim->target == 0) victim->target = victim->spec.n_prompt;
     waiting_push_front(s, victim);
@@ -640,13 +641,18 @@ static void preempt(Sched* s, Req* victim) {
 static bool preempt_for(Sched* s, const Req* r) {
     Req* victim = NULL;
     for (Req* q = s->running_head; q; q = q->next) {
-        if (q->arrival >= r->arrival) victim = q; /* youngest eligible */
+        if (q != r && q->arrival >= r->arrival) victim = q; /* youngest other */
     }
     if (victim) { preempt(s, victim); return true; }
     if (s->prefilling && s->prefilling != r) {
         preempt(s, s->prefilling);
         s->st.prefill_yields++;
         return true;
+    }
+    /* Last resort: yield `r` itself if it is still RUNNING (when no younger
+     * RUNNING request or in-flight prefill exists). */
+    for (Req* q = s->running_head; q; q = q->next) {
+        if (q == r) { preempt(s, q); return true; }
     }
     return false;
 }
@@ -812,9 +818,9 @@ u32 sched_step(Sched* s) {
      * co-runs; it never displaces one. Built first so [0, n_decode) is the
      * decode span by construction. */
     u32 n = 0;
+    Req* prev = NULL;
     Req* r = s->running_head;
     while (r) {
-        Req* nxt = r->next; /* r may be preempted (and relinked) below */
         bool backed = back_decode_row(s, r);
         if (!backed && r->kv != NULL) {
             /* Nothing was eligible to preempt and `r` still holds its handle,
@@ -831,8 +837,11 @@ u32 sched_step(Sched* s) {
             s->row_tok[n] = tok_at(r, r->n_done);
             s->row_req[n] = r->spec.id;
             n++;
+            prev = r;
+            r = r->next; /* read AFTER backing, in case victims were unlinked */
+        } else {
+            r = prev ? prev->next : s->running_head;
         }
-        r = nxt;
     }
     u32 n_decode = n;
 
