@@ -708,6 +708,10 @@ stoke_status stoke_submit(stoke_engine* e, const stoke_request* req) {
             return fail(STOKE_ERR_INVALID_ARG,
                         "stoke_submit: invalid request parameters");
         }
+        if (sres == SCHED_SUBMIT_OOM) {
+            return fail(STOKE_ERR_OUT_OF_MEMORY,
+                        "stoke_submit: out of memory allocating request state");
+        }
         return fail(STOKE_ERR_DUPLICATE_ID,
                     "stoke_submit: an id already live was submitted again");
     }
@@ -840,13 +844,10 @@ int32_t stoke_detokenize(const stoke_engine* e, uint32_t id, char* buf,
  * worst case.
  */
 
-/* The encoder's stated worst case is 3 ids per byte of `{role}
-{content}`.
- * Around that, per message: the <|im_start|> and <|im_end|> ids, and the "
-"
+/* The encoder's stated worst case is 3 ids per byte of `{role}\n{content}`.
+ * Around that, per message: the <|im_start|> and <|im_end|> ids, and the "\n"
  * separator which is itself encoded and so may cost up to 3. That is 5, and
- * this allows 8. The fixed tail is one id plus an encode of "assistant
-" (10
+ * this allows 8. The fixed tail is one id plus an encode of "assistant\n" (10
  * bytes, so up to 30) = 31, and this allows 64.
  *
  * ⚠ The slack is deliberate and was NOT free to get wrong: an earlier version

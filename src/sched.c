@@ -469,13 +469,24 @@ SchedSubmitStatus sched_submit_ex(Sched* s, const SchedRequest* req) {
             return SCHED_SUBMIT_DUPLICATE_ID;
         }
     }
-    tomb_remove(s, req->id);
-    Req* r = (Req*)xcalloc(1, sizeof(Req));
+    Req* r = (Req*)calloc(1, sizeof(Req));
+    if (!r) {
+        pthread_mutex_unlock(&s->mu);
+        return SCHED_SUBMIT_OOM;
+    }
     r->spec = *req;
     r->state = SCHED_WAITING;
-    r->gen = (u32*)xcalloc(req->max_tokens, sizeof(u32));
+    r->gen = (u32*)calloc(req->max_tokens, sizeof(u32));
     r->ring_mask = pow2_at_least(req->max_tokens) - 1u;
-    r->ring = (u32*)xcalloc((size_t)r->ring_mask + 1u, sizeof(u32));
+    r->ring = (u32*)calloc((size_t)r->ring_mask + 1u, sizeof(u32));
+    if (!r->gen || !r->ring) {
+        free(r->gen);
+        free(r->ring);
+        free(r);
+        pthread_mutex_unlock(&s->mu);
+        return SCHED_SUBMIT_OOM;
+    }
+    tomb_remove(s, req->id);
     r->all_next = s->submitted;
     s->submitted = r;
     pthread_mutex_unlock(&s->mu);

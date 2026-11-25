@@ -171,7 +171,8 @@ typedef enum {
     SCHED_SUBMIT_OK = 0,
     SCHED_SUBMIT_INVALID,
     SCHED_SUBMIT_TOO_LONG,
-    SCHED_SUBMIT_DUPLICATE_ID
+    SCHED_SUBMIT_DUPLICATE_ID,
+    SCHED_SUBMIT_OOM
 } SchedSubmitStatus;
 
 SchedSubmitStatus sched_submit_ex(Sched* s, const SchedRequest* req);
