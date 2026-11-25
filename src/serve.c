@@ -13,10 +13,11 @@ struct ServeHost {
      * must not allocate. */
     f32*  xbuf;  /* [cap][n_embd]  hidden state out of the forward   */
     f32** xp;    /* [cap]                                            */
-    f32** yp;    /* [cap]  the subset of rows that yield an id       */
-    f32*  lbuf;  /* [cap][n_vocab] logits                            */
-    f32** lp;    /* [cap]                                            */
+    f32** yp;    /* [l_cap] the subset of rows that yield an id      */
+    f32*  lbuf;  /* [l_cap][n_vocab] logits                          */
+    f32** lp;    /* [l_cap]                                          */
     u32   cap;
+    u32   l_cap;
 
     u64 rows, steps;
 
@@ -25,21 +26,25 @@ struct ServeHost {
     void*         sctx;
 };
 
-static void ensure(ServeHost* h, u32 n) {
+static void ensure_x(ServeHost* h, u32 n) {
     if (n <= h->cap) return;
     h->xbuf = (f32*)xrealloc(h->xbuf, (size_t)n * h->n_embd * sizeof(f32));
-    h->lbuf = (f32*)xrealloc(h->lbuf, (size_t)n * h->n_vocab * sizeof(f32));
     h->xp = (f32**)xrealloc(h->xp, (size_t)n * sizeof(f32*));
-    h->yp = (f32**)xrealloc(h->yp, (size_t)n * sizeof(f32*));
-    h->lp = (f32**)xrealloc(h->lp, (size_t)n * sizeof(f32*));
     h->cap = n;
-    /* EVERY pointer is rebuilt, not just the new ones: the reallocs above may
-     * have MOVED both buffers, which leaves every previously stored row pointer
-     * dangling. Same hazard, and same answer, as model.c's scratch_n_ensure --
-     * reachable only by a batch that grows, so a fixed-width test never sees
-     * it. */
     for (u32 i = 0; i < n; i++) {
         h->xp[i] = h->xbuf + (size_t)i * h->n_embd;
+    }
+}
+
+/* Logits buffers sized by yield count (n_decode + at most 1), never by
+ * n_rows (which includes up to 256 non-yielding prefill rows -- audit E-010). */
+static void ensure_l(ServeHost* h, u32 n_yield) {
+    if (n_yield <= h->l_cap) return;
+    h->lbuf = (f32*)xrealloc(h->lbuf, (size_t)n_yield * h->n_vocab * sizeof(f32));
+    h->yp = (f32**)xrealloc(h->yp, (size_t)n_yield * sizeof(f32*));
+    h->lp = (f32**)xrealloc(h->lp, (size_t)n_yield * sizeof(f32*));
+    h->l_cap = n_yield;
+    for (u32 i = 0; i < n_yield; i++) {
         h->lp[i] = h->lbuf + (size_t)i * h->n_vocab;
     }
 }
@@ -64,7 +69,9 @@ static double g_step_t0 = 0.0;
 static void serve_step(void* ctx, const SchedStep* in, u32* out) {
     ServeHost* h = (ServeHost*)ctx;
     if (in->n_rows == 0) return;
-    ensure(h, in->n_rows);
+    u32 n_yield = in->n_decode + (in->prefill_completes ? 1u : 0u);
+    ensure_x(h, in->n_rows);
+    if (n_yield > 0) ensure_l(h, n_yield);
     if (g_step_trace < 0) {
         const char* e = getenv("STOKE_STEP_TRACE");
         g_step_trace = (e != NULL && e[0] == '1') ? 1 : 0;
@@ -77,9 +84,9 @@ static void serve_step(void* ctx, const SchedStep* in, u32* out) {
 
     double t_fwd1 = g_step_trace ? now_ms() : 0.0;
 
-    u32 n_yield = in->n_decode;
-    for (u32 i = 0; i < in->n_decode; i++) h->yp[i] = h->xp[i];
-    if (in->prefill_completes) h->yp[n_yield++] = h->xp[in->n_rows - 1u];
+    u32 yi = 0;
+    for (u32 i = 0; i < in->n_decode; i++) h->yp[yi++] = h->xp[i];
+    if (in->prefill_completes) h->yp[yi++] = h->xp[in->n_rows - 1u];
 
     if (n_yield > 0) {
         /* ONE projection for the whole yielding set. token_embd is 319 MB on

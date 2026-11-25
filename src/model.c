@@ -630,8 +630,8 @@ static void scratch_alloc(Model* m, SeqScratch* sc) {
     sc->s_up       = (f32*)xmalloc((size_t)m->n_ff * sizeof(f32));
     sc->s_x        = (f32*)xmalloc((size_t)m->n_embd * sizeof(f32));
     sc->s_h        = (f32*)xmalloc((size_t)m->n_embd * sizeof(f32));
-    sc->s_xout     = (f32*)xmalloc((size_t)m->n_embd * sizeof(f32));
-    sc->s_logits   = (f32*)xmalloc((size_t)m->n_vocab * sizeof(f32));
+    sc->s_xout     = NULL;
+    sc->s_logits   = NULL;
     sc->s_aq_bytes = m->scratch.s_aq_bytes;
     sc->s_aq       = (u8*)xmalloc((size_t)sc->s_aq_bytes);
 }
