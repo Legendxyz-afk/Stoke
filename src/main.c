@@ -22,6 +22,9 @@
 #include <string.h>
 
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -256,7 +259,23 @@ static void decode_append(const Tok* t, u32 id, char** buf, u64* cap, u64* w) {
  * tokenize_cmd_setup's own `who`), so e.g. a `stoke tokenize --roundtrip`
  * I/O failure doesn't misreport itself as plain `stoke tokenize`. */
 static char* read_whole_file(const char* path, const char* who, u64* out_len) {
-    FILE* f = fopen(path, "rb");
+    FILE* f = NULL;
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                   NULL, 0);
+    if (wlen > 0) {
+        wchar_t* wpath = (wchar_t*)xmalloc((size_t)wlen * sizeof(wchar_t));
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                wpath, wlen) > 0) {
+            f = _wfopen(wpath, L"rb");
+        }
+        free(wpath);
+    } else {
+        f = fopen(path, "rb");
+    }
+#else
+    f = fopen(path, "rb");
+#endif
     if (!f) {
         fatal("%s: cannot open '%s' -- %s", who, path, strerror(errno));
     }
@@ -1644,6 +1663,30 @@ int main(int argc, char** argv) {
      * work at all -- force binary mode so this translation never
      * happens. */
     _setmode(_fileno(stdout), _O_BINARY);
+
+    /* Read the command line as UTF-16 and convert to UTF-8 so paths outside
+     * the system ANSI code page survive into gguf_open / stoke_open (E-021). */
+    {
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv && wargc > 0) {
+            char** u8argv = (char**)xcalloc((size_t)wargc + 1u, sizeof(char*));
+            for (int i = 0; i < wargc; i++) {
+                int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1,
+                                              NULL, 0, NULL, NULL);
+                if (len > 0) {
+                    u8argv[i] = (char*)xmalloc((size_t)len);
+                    WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, u8argv[i],
+                                        len, NULL, NULL);
+                } else {
+                    u8argv[i] = (char*)xcalloc(1, 1);
+                }
+            }
+            LocalFree(wargv);
+            argc = wargc;
+            argv = u8argv;
+        }
+    }
 #endif
 
     if (argc < 2) {

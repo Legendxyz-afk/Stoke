@@ -66,7 +66,7 @@ ifeq ($(OS),Windows_NT)
   # closesocket, ioctlsocket, getaddrinfo...). Added at M6 rung A2. On POSIX
   # these live in libc and there is nothing to link, which is one more thing
   # src/net.h exists to keep out of every other file.
-  LIBS += -ladvapi32 -lws2_32
+  LIBS += -ladvapi32 -lws2_32 -lshell32
 else
   PLAT := linux
   EXE  :=

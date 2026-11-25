@@ -236,12 +236,32 @@ static void map_pin(MappedFile* mf) {
 
 #ifdef _WIN32
 static void map_open(const char* path, MappedFile* mf) {
-    HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+    HANDLE fh = INVALID_HANDLE_VALUE;
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                   NULL, 0);
+    if (wlen > 0) {
+        wchar_t* wpath = (wchar_t*)xmalloc((size_t)wlen * sizeof(wchar_t));
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                                wpath, wlen) > 0) {
+            fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (fh == INVALID_HANDLE_VALUE) {
-        fatal("gguf: cannot open '%s' -- CreateFileA failed (error %lu) -- "
-              "does the file exist?",
-              path, (unsigned long)GetLastError());
+        }
+        free(wpath);
+        if (fh == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            fatal("gguf: cannot open '%s' -- CreateFileW failed (error %lu) -- "
+                  "does the file exist?",
+                  path, (unsigned long)err);
+        }
+    } else {
+        /* Fallback for callers passing legacy ANSI bytes instead of UTF-8. */
+        fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (fh == INVALID_HANDLE_VALUE) {
+            fatal("gguf: cannot open '%s' -- CreateFileA failed (error %lu) -- "
+                  "does the file exist?",
+                  path, (unsigned long)GetLastError());
+        }
     }
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(fh, &sz)) {
