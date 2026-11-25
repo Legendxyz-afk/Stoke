@@ -28,18 +28,18 @@ if ! "$bin" "$model" > "$out" 2>&1; then
 fi
 
 # ⚠ EVERY CASE IS CHECKED BY NAME, not just the OK line. The binary counts its
-# own cases and refuses to print OK unless all seven ran -- but a future edit that
+# own cases and refuses to print OK unless all ten ran -- but a future edit that
 # returns early from main would satisfy both that counter and a bare grep for
-# OK. Seven greps cost nothing and cannot be satisfied by a shorter run.
-for c in A B C D E F G; do
+# OK. Ten greps cost nothing and cannot be satisfied by a shorter run.
+for c in A B C D E F G H I J; do
     if ! grep -q "^abi_sample: \[$c\]" "$out"; then
         echo "abi_sample: FAIL -- case [$c] did not report" >&2
         sed 's/^/  /' "$out" >&2
         exit 1
     fi
 done
-if ! grep -q "^abi_sample: OK (7 cases)$" "$out"; then
-    echo "abi_sample: FAIL -- exited 0 without its OK line for all seven cases" >&2
+if ! grep -q "^abi_sample: OK (10 cases)$" "$out"; then
+    echo "abi_sample: FAIL -- exited 0 without its OK line for all ten cases" >&2
     sed 's/^/  /' "$out" >&2
     exit 1
 fi
