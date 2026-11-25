@@ -28,6 +28,7 @@
 #include "tok.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -104,6 +105,13 @@ typedef struct {
     SampleParams p;
     u32          n_prompt;
     u32          tail_n; /* min(n_prompt, SAMPLE_PENALTY_LAST_N) */
+    /* 1 = a GREEDY request: release any slot still held under this id and
+     * claim none. Every accepted request posts an entry since ids became
+     * reusable (E-002): a greedy request that reused the id of a just-finished
+     * sampled one used to find that request's slot still live -- the sweep
+     * asks sched_is_live(id), and the new request IS live -- and was sampled
+     * with the old temperature, seed and history (2026-11-25 audit, G-03). */
+    u32          greedy;
     u32          tail[SAMPLE_PENALTY_LAST_N];
 } SamplePend;
 
@@ -141,6 +149,16 @@ struct stoke_engine {
     u32             n_pend, cap_pend;
     SamplePend*     pend_spare; /* step thread only, between swaps */
     u32             cap_spare;
+
+    /* Bumped under pend_mu by every stoke_submit BEFORE it asks the scheduler,
+     * so by the time a request can reach the sampler its bump is visible
+     * (sched's mutex orders the two). The step thread records the value its
+     * last drain took. A difference means a submit may have an entry to post:
+     * stoke_sample_cb then drains first -- blocking on pend_mu until that
+     * submit has posted -- instead of trusting a slot it finds by id (G-03).
+     * One atomic load per sampled token; the lock only when one is due. */
+    _Atomic u32     pend_gen;
+    u32             pend_drained; /* step thread only */
 };
 
 /* ---- errors ------------------------------------------------------------
@@ -411,6 +429,15 @@ static void sample_drain(stoke_engine* e);
 static u32 stoke_sample_cb(void* ctx, u64 req_id, u32 pos, const f32* logits,
                            u32 n_vocab) {
     stoke_engine* e = (stoke_engine*)ctx;
+    /* ⚠ A HIT IS NOT TRUSTED WHILE A SUBMIT IS OUTSTANDING (G-03, 2026-11-25).
+     * A slot found by id may belong to the id's PREVIOUS request, if the id
+     * was reused by a submit whose entry this thread has not drained yet --
+     * and if that submit was greedy, there is no miss below to catch it. So
+     * any submit since the last drain is drained first; pend_mu then waits for
+     * a submit still between sched_submit and posting its entry. */
+    if (atomic_load_explicit(&e->pend_gen, memory_order_acquire) != e->pend_drained) {
+        sample_drain(e);
+    }
     SampleSlot*   sl = slot_for(e, req_id);
     if (!sl) {
         /* ⚠⚠ THE MID-STEP SUBMIT, AND WHY THE DRAIN IS REPEATED HERE. A request
@@ -538,6 +565,9 @@ static void sample_drain(stoke_engine* e) {
     SamplePend* batch;
     u32         n;
     pthread_mutex_lock(&e->pend_mu);
+    /* Every bump so far happened under this mutex, so whatever it counted is
+     * either in the batch taken below or was refused by the scheduler. */
+    e->pend_drained = atomic_load_explicit(&e->pend_gen, memory_order_relaxed);
     n = e->n_pend;
     if (n) {
         batch         = e->pend;
@@ -559,6 +589,9 @@ static void sample_drain(stoke_engine* e) {
          * a slot the sweep has not reached. Take it back rather than claim a
          * second one, or the old request's history would be this one's. */
         slot_release(e, batch[k].req_id);
+        /* A greedy request's entry exists only for the release above: it
+         * claims nothing, and installs no sampler (G-03). */
+        if (batch[k].greedy) continue;
 
         SampleSlot* sl = NULL;
         for (u32 i = 0; i < e->n_slots; i++) {
@@ -673,23 +706,35 @@ stoke_status stoke_submit(stoke_engine* e, const stoke_request* req) {
      * E-006: a full 256-entry queue used to drop them and the request ran
      * greedy). Lock order is pend_mu, then the scheduler's; nothing takes them
      * the other way round, because the step thread drains pend_mu only while
-     * the scheduler's lock is released. */
-    if (wants_sampling) {
-        pthread_mutex_lock(&e->pend_mu);
-        if (e->n_pend == e->cap_pend) {
-            u32         want  = e->cap_pend ? e->cap_pend * 2u : 16u;
-            SamplePend* grown = (SamplePend*)realloc(e->pend,
-                                                     (size_t)want * sizeof(SamplePend));
-            if (!grown) {
+     * the scheduler's lock is released.
+     *
+     * ▶ A GREEDY REQUEST TAKES THE SAME PATH and posts a RELEASE entry (G-03,
+     * 2026-11-25): since E-002 an id can be reused, and a greedy request has
+     * to take back a slot its id's previous, sampled holder may still hold.
+     * If the queue cannot grow, a greedy request is still submitted, without
+     * its entry -- it never needed params, and refusing it here would be a new
+     * way for a greedy submit to fail. */
+    pthread_mutex_lock(&e->pend_mu);
+    int room = 1;
+    if (e->n_pend == e->cap_pend) {
+        u32         want  = e->cap_pend ? e->cap_pend * 2u : 16u;
+        SamplePend* grown = (SamplePend*)realloc(e->pend,
+                                                 (size_t)want * sizeof(SamplePend));
+        if (!grown) {
+            if (wants_sampling) {
                 pthread_mutex_unlock(&e->pend_mu);
                 return fail(STOKE_ERR_OUT_OF_MEMORY,
                             "stoke_submit: out of memory queueing the sampling "
                             "parameters");
             }
+            room = 0;
+        } else {
             e->pend     = grown;
             e->cap_pend = want;
         }
     }
+    /* Before the scheduler can see the request -- see pend_gen. */
+    atomic_fetch_add_explicit(&e->pend_gen, 1u, memory_order_release);
 
     SchedSubmitStatus sres = sched_submit_ex(e->sched, &sr);
     bool accepted = (sres == SCHED_SUBMIT_OK);
@@ -698,20 +743,25 @@ stoke_status stoke_submit(stoke_engine* e, const stoke_request* req) {
      * leaves nothing behind to be matched by a later request that happens to
      * reuse the id. The slot itself is claimed by the step thread -- see
      * sample_prologue for why this function must not touch the table. */
-    if (wants_sampling) {
-        if (accepted) {
-            SamplePend* pd = &e->pend[e->n_pend];
-            pd->req_id   = req->id;
+    if (accepted && room) {
+        SamplePend* pd = &e->pend[e->n_pend];
+        pd->req_id = req->id;
+        pd->greedy = wants_sampling ? 0u : 1u;
+        if (wants_sampling) {
             pd->p        = sp;
             pd->n_prompt = req->n_prompt;
             pd->tail_n   = req->n_prompt < SAMPLE_PENALTY_LAST_N
                                ? req->n_prompt : SAMPLE_PENALTY_LAST_N;
             memcpy(pd->tail, req->prompt_ids + (req->n_prompt - pd->tail_n),
                    (size_t)pd->tail_n * sizeof(u32));
-            e->n_pend++;
+        } else {
+            memset(&pd->p, 0, sizeof pd->p);
+            pd->n_prompt = 0;
+            pd->tail_n   = 0;
         }
-        pthread_mutex_unlock(&e->pend_mu);
+        e->n_pend++;
     }
+    pthread_mutex_unlock(&e->pend_mu);
     if (!accepted) {
         if (sres == SCHED_SUBMIT_TOO_LONG) {
             return fail(STOKE_ERR_TOO_LONG,

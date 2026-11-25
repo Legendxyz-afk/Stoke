@@ -31,6 +31,12 @@
  *       slot handed on with its last occupant's history still in it changes the
  *       answer only at positions the new request never writes, which is why the
  *       shorter prompt is load-bearing rather than decorative.
+ *   [H] [I] [J] the penalty window includes the prompt; more sampled requests
+ *       than max_seqs; a submit burst past the old 256-deep queue (E-006/7).
+ *   [K] a GREEDY request that reuses the id of a sampled request which has
+ *       just finished -- the README's loop: submit, poll to the finish, submit
+ *       again -- runs greedy. It used to find the old request's slot still live
+ *       and was sampled with its params (2026-11-25 audit, G-03).
  *
  * ⚠ IT INCLUDES NOTHING FROM src/ EXCEPT stoke.h, for the same reason
  * abi_smoke.c does: reaching around the header here would hide a defect IN the
@@ -527,8 +533,43 @@ int main(int argc, char** argv) {
         g_cases++;
     }
 
-    if (g_cases != 10) {
-        fprintf(stderr, "abi_sample: FAIL only %d of 10 cases ran\n", g_cases);
+    /* ---- [K] a reused id does not inherit a sampling slot (G-03) ---------
+     * The sampled request finishes and is polled to its finish inside drive();
+     * the greedy one is submitted with the same id before any further step, so
+     * the slot sweep has not run in between. That is the window: the sweep
+     * releases a slot only when its id is not live, and the resubmitted id is. */
+    {
+        Run hot;
+        memset(&hot, 0, sizeof hot);
+        hot.id = 3000; hot.temperature = 2.5f; hot.seed = 20260829u;
+        if (drive(&hot, 1) != 0) { stoke_close(g_e); return fail("drive(K hot)"); }
+        /* Anti-vacuity: if the sampled stream were the greedy one, a greedy run
+         * that inherited its slot would pass. */
+        if (same(&hot, &greedy)) {
+            fprintf(stderr, "abi_sample: FAIL [K] the sampled stream equals the "
+                            "greedy one, so [K] could not see the defect (FIXTURE)\n");
+            stoke_close(g_e);
+            return 1;
+        }
+        Run again;
+        memset(&again, 0, sizeof again);
+        again.id = 3000; /* the same id, greedy */
+        if (drive(&again, 1) != 0) { stoke_close(g_e); return fail("drive(K again)"); }
+        if (!same(&again, &greedy)) {
+            fprintf(stderr, "abi_sample: FAIL [K] a greedy request reusing a sampled "
+                            "request's id did not run greedy%s\n",
+                    same(&again, &hot) ? " -- it replayed the old request's sampled "
+                                         "stream: it ran on the old slot" : "");
+            stoke_close(g_e);
+            return 1;
+        }
+        printf("abi_sample: [K] a greedy request reusing a sampled request's id "
+               "runs greedy\n");
+        g_cases++;
+    }
+
+    if (g_cases != 11) {
+        fprintf(stderr, "abi_sample: FAIL only %d of 11 cases ran\n", g_cases);
         stoke_close(g_e);
         return 1;
     }
