@@ -181,15 +181,17 @@ static inline void* xrealloc(void* ptr, size_t size) {
 
 #ifdef _WIN32
 static inline double now_ms(void) {
-    static LARGE_INTEGER freq;
-    static int have_freq = 0;
-    if (!have_freq) {
-        QueryPerformanceFrequency(&freq);
-        have_freq = 1;
+    static volatile LONGLONG freq_hz = 0;
+    LONGLONG f = InterlockedCompareExchange64(&freq_hz, 0, 0);
+    if (f == 0) {
+        LARGE_INTEGER li;
+        QueryPerformanceFrequency(&li);
+        InterlockedCompareExchange64(&freq_hz, li.QuadPart, 0);
+        f = li.QuadPart;
     }
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
-    return (double)counter.QuadPart * 1000.0 / (double)freq.QuadPart;
+    return (double)counter.QuadPart * 1000.0 / (double)f;
 }
 #else
 static inline double now_ms(void) {

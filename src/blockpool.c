@@ -7,6 +7,7 @@
 
 typedef struct {
     u32 prev, next;              /* free-list links; BP_NIL when not listed */
+    u32 hnext;                   /* hash-bucket link; BP_NIL when unindexed */
     u32 refcount;                /* I1: == references from live tables      */
     u32 arena_slot;
     u64 hash;                    /* chained H(parent_hash, ids), full only  */
@@ -34,6 +35,8 @@ struct BlockPool {
     u32 reserved_total;
     int step_open;
     BpSeq* seqs;                 /* live sequences                          */
+    u32* hbuckets;               /* O(1) dedup hash table (audit E-012)     */
+    u32  nhbuckets;
 };
 
 /* ---- free list (indices, so realloc cannot break it) ---------------- */
@@ -74,9 +77,57 @@ static void fl_unlink(BlockPool* bp, u32 i) {
 
 /* ---- lifecycle ------------------------------------------------------ */
 
+static u32 pow2_buckets(u32 cap) {
+    u32 n = 16u;
+    while (n < cap * 2u && n < (1u << 30)) n <<= 1;
+    return n;
+}
+
+static void hash_rehash(BlockPool* bp, u32 new_nbuckets) {
+    u32* nb = (u32*)xmalloc((size_t)new_nbuckets * sizeof(u32));
+    for (u32 i = 0; i < new_nbuckets; i++) nb[i] = BP_NIL;
+    u32 mask = new_nbuckets - 1u;
+    for (u32 i = 0; i < bp->capacity; i++) {
+        bp->b[i].hnext = BP_NIL;
+        if (bp->b[i].hash != 0 && bp->b[i].refcount > 0) {
+            u32 b = (u32)bp->b[i].hash & mask;
+            bp->b[i].hnext = nb[b];
+            nb[b] = i;
+        }
+    }
+    free(bp->hbuckets);
+    bp->hbuckets = nb;
+    bp->nhbuckets = new_nbuckets;
+}
+
+static void hash_unindex(BlockPool* bp, u32 bi) {
+    u64 h = bp->b[bi].hash;
+    if (h == 0 || !bp->hbuckets) {
+        bp->b[bi].hash = 0;
+        bp->b[bi].hnext = BP_NIL;
+        return;
+    }
+    u32  b  = (u32)h & (bp->nhbuckets - 1u);
+    u32* pp = &bp->hbuckets[b];
+    while (*pp != BP_NIL && *pp != bi) pp = &bp->b[*pp].hnext;
+    if (*pp == bi) *pp = bp->b[bi].hnext;
+    bp->b[bi].hash = 0;
+    bp->b[bi].hnext = BP_NIL;
+}
+
+static void hash_index(BlockPool* bp, u32 bi, u64 h) {
+    if (bp->b[bi].hash != 0) hash_unindex(bp, bi);
+    bp->b[bi].hash = h;
+    if (h == 0 || !bp->hbuckets) return;
+    u32 b = (u32)h & (bp->nhbuckets - 1u);
+    bp->b[bi].hnext = bp->hbuckets[b];
+    bp->hbuckets[b] = bi;
+}
+
 static void block_init(BpBlock* x, u32 slot) {
     memset(x, 0, sizeof(*x));
     x->prev = x->next = BP_NIL;
+    x->hnext = BP_NIL;
     x->arena_slot = slot;
     x->placement = BP_HOST;
 }
@@ -88,6 +139,9 @@ BlockPool* bp_open(u32 capacity) {
     bp->capacity = capacity;
     bp->free_head = bp->free_tail = BP_NIL;
     bp->pending_head = BP_NIL;
+    bp->nhbuckets = pow2_buckets(capacity);
+    bp->hbuckets = (u32*)xmalloc((size_t)bp->nhbuckets * sizeof(u32));
+    for (u32 i = 0; i < bp->nhbuckets; i++) bp->hbuckets[i] = BP_NIL;
     for (u32 i = 0; i < capacity; i++) { block_init(&bp->b[i], i); fl_push_tail(bp, i); }
     return bp;
 }
@@ -96,6 +150,7 @@ void bp_close(BlockPool* bp) {
     if (!bp) return;
     BpSeq* s = bp->seqs;
     while (s) { BpSeq* n = s->next; free(s->table); free(s); s = n; }
+    free(bp->hbuckets);
     free(bp->b);
     free(bp);
 }
@@ -132,6 +187,8 @@ bool bp_resize(BlockPool* bp, u32 new_capacity) {
         }
     }
     bp->capacity = new_capacity;
+    u32 want_b = pow2_buckets(new_capacity);
+    if (want_b > bp->nhbuckets) hash_rehash(bp, want_b);
     return true;
 }
 
@@ -192,7 +249,7 @@ static void block_deref(BlockPool* bp, u32 i) {
             bp->pending_head = i;
         } else {
             x->n_filled = 0;
-            x->hash = 0;
+            hash_unindex(bp, i);
             fl_push_tail(bp, i);
         }
     }
@@ -248,7 +305,7 @@ bool bp_append(BlockPool* bp, BpSeq* seq, u32 token_id) {
 
     if (x->n_filled == BP_BLOCK_TOKENS) {
         u64 parent = (seq->nblocks >= 2) ? bp->b[seq->table[seq->nblocks - 2]].hash : 0;
-        x->hash = hash_block(parent, x->ids);
+        hash_index(bp, bi, hash_block(parent, x->ids));
     }
     return true;
 }
@@ -304,7 +361,7 @@ bool bp_seq_set_token(BlockPool* bp, BpSeq* seq, u32 pos, u32 token_id) {
              * makes the block storage-only, which is the safe direction. */
             if (parent == 0) return true;
         }
-        x->hash = hash_block(parent, x->ids);
+        hash_index(bp, seq->table[ord], hash_block(parent, x->ids));
     }
     return true;
 }
@@ -354,7 +411,7 @@ void bp_step_retire(BlockPool* bp) {
         BpBlock* x = &bp->b[i];
         x->pending = 0;
         x->n_filled = 0;
-        x->hash = 0;
+        hash_unindex(bp, i);
         x->prev = x->next = BP_NIL;
         fl_push_tail(bp, i);
         i = nx;
@@ -366,7 +423,9 @@ void bp_step_retire(BlockPool* bp) {
 
 u32 bp_dedup_find(const BlockPool* bp, u64 parent_hash, const u32* ids) {
     u64 want = hash_block(parent_hash, ids);
-    for (u32 i = 0; i < bp->capacity; i++) {
+    if (!bp->hbuckets || bp->nhbuckets == 0) return BP_NIL;
+    u32 b = (u32)want & (bp->nhbuckets - 1u);
+    for (u32 i = bp->hbuckets[b]; i != BP_NIL; i = bp->b[i].hnext) {
         const BpBlock* x = &bp->b[i];
         if (x->refcount == 0 || x->n_filled != BP_BLOCK_TOKENS) continue;
         if (x->hash != want) continue;
@@ -386,7 +445,8 @@ u64 bp_test_hash(u64 parent_hash, const u32* ids) {
 
 void bp_test_force_hash(BlockPool* bp, u32 block, u64 hash) {
     if (block >= bp->capacity) fatal("bp_test_force_hash: block %u out of range", block);
-    bp->b[block].hash = hash;
+    if (hash == 0) hash_unindex(bp, block);
+    else hash_index(bp, block, hash);
 }
 
 bool bp_seq_adopt(BlockPool* bp, BpSeq* seq, u32 block) {
