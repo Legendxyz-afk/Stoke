@@ -308,7 +308,13 @@ int32_t stoke_poll(stoke_engine* e, uint64_t id, uint32_t* out, int32_t cap,
 
 /* Asks for `id` to stop. It finishes with STOKE_FINISH_CANCELLED; tokens
  * already generated remain pollable. Not instantaneous -- a step in flight
- * completes first. */
+ * completes first.
+ *
+ * ⚠ CANCELLING DOES NOT RELEASE IT. Like any request, a cancelled one gives
+ * back its memory when a stoke_poll reports its finish (or its id is submitted
+ * again). A caller that cancels and never polls again keeps its record and its
+ * output buffers (about 8 bytes per max_tokens) alive until stoke_close: keep
+ * polling it until finish != STOKE_FINISH_NONE, as `stoke serve` does. */
 stoke_status stoke_cancel(stoke_engine* e, uint64_t id);
 
 /* ---- text -------------------------------------------------------------- */

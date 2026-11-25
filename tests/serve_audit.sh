@@ -68,7 +68,8 @@ guard=$(golden_lib_guard "$builddir")
 
 # Counted, not estimated: the server exits after exactly this many, and the
 # count is asserted at the end so a request that never arrived cannot pass.
-n_requests=8
+# (The abandoned stream in the G-04 case never completes, so it is not one.)
+n_requests=13
 
 $guard "$bin" serve "$model" --port "$port" --ctx 1024 --seqs 2 --threads 8 \
     --max-requests "$n_requests" -v > "$srvlog" 2>&1 &
@@ -87,6 +88,7 @@ post() {
 }
 
 prompt_tokens_of() { sed -n 's/.*"prompt_tokens":\([0-9][0-9]*\).*/\1/p' "$raw" | head -1; }
+completion_tokens_of() { sed -n 's/.*"completion_tokens":\([0-9][0-9]*\).*/\1/p' "$raw" | head -1; }
 content_of()       { sed -n 's/.*"content":"\([^"]*\)".*/\1/p' "$raw" | head -1; }
 
 # same <finding> <what> <a> <b>: both non-empty and equal.
@@ -140,6 +142,38 @@ post /v1/chat/completions "$(chat1 user "say $(u 0022)hi$(u 0022)")"
 same "E-019" "the short quote escape and u+0022 are the same quote once decoded" \
     "$pt_q_short" "$(prompt_tokens_of)"
 
+# ---- G-04 (2026-11-25 audit): a request whose client left is RELEASED -------
+#
+# The server cancels such a request (E-024 notices the closed socket) and
+# forgets the connection, but the scheduler frees a request only when a poll
+# reports its finish -- so its id, token record and output ring stayed in the
+# engine for good, once per disconnect and once per Lorren STOP. It now polls
+# the id until the finish and says so under -v (checked after the server
+# exits). curl gives up two seconds into a 400-token stream: well inside the
+# generation on any box this runs on. The requests after it keep the engine
+# stepping, so the cancel lands and the poll can see it.
+curl -sS -N --http1.1 --max-time 2 -o /dev/null -X POST "$url/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{"messages":[{"role":"user","content":"Count from one to five hundred, one number per line."}],"max_tokens":400,"stream":true}' \
+    2> /dev/null
+
+# ---- E-025: a field the server cannot honour as typed is refused, not guessed -
+post /v1/chat/completions '{"messages":[{"role":"user","content":"Say A"}],"max_tokens":1,"stream":"true"}'
+[ "$code" = "400" ] || say_fail "E-025" "'stream' given as a string must be a 400, got '$code'"
+post /v1/chat/completions '{"messages":[{"role":"user","content":"Say A"}],"max_tokens":1,"stream_options":5}'
+[ "$code" = "400" ] || say_fail "E-025" "'stream_options' given as a number must be a 400, got '$code'"
+post /v1/chat/completions '{"messages":[{"role":"user","content":"Say A"}],"max_tokens":1.5}'
+[ "$code" = "400" ] || say_fail "E-025" "a fractional 'max_tokens' must be a 400, got '$code'"
+post /v1/chat/completions '{"messages":[{"role":"user","content":"Say A"}],"max_tokens":null,"max_completion_tokens":1}'
+[ "$code" = "200" ] || say_fail "E-025" "'max_tokens': null beside max_completion_tokens must be a 200, got '$code'"
+same "E-025" "max_completion_tokens 1 must bound the answer as max_tokens does" \
+    "1" "$(completion_tokens_of)"
+
+# ---- E-028.9: HTTP/1.1 needs exactly one Host header (RFC 9112 3.2) -----------
+code=$(curl -sS --http1.1 -o "$raw" -w '%{http_code}' -H 'Host:' "$url/health" \
+    2> "$builddir/serve_audit.err")
+[ "$code" = "400" ] || say_fail "E-028" "an HTTP/1.1 request with no Host header must be a 400, got '$code'"
+
 # ---- the end of the session ---------------------------------------------------
 
 wait "$srv_pid"
@@ -150,6 +184,10 @@ fi
 if ! grep -q "^stoke serve: $n_requests requests completed, exiting$" "$srvlog"; then
     say_fail "setup" "the server did not report $n_requests completed requests"
 fi
+released=$(grep -c "released after its client went away" "$srvlog")
+if [ "$released" != "1" ]; then
+    say_fail "G-04" "the abandoned stream must be released exactly once, the log says $released time(s)"
+fi
 
 if [ "$fail" -ne 0 ]; then
     echo "serve_audit: server log follows" >&2
@@ -157,5 +195,5 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 rm -f "$srvlog" "$raw" "$builddir/serve_audit.err"
-echo "serve_audit: OK (the 2026-11-12 audit's server findings stay fixed)"
+echo "serve_audit: OK (the 2026-11-12 and 2026-11-25 audits' server findings stay fixed)"
 exit 0

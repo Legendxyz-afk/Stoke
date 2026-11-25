@@ -60,6 +60,11 @@
 #define MAX_CONNS 48
 _Static_assert(MAX_CONNS + 1 <= NET_WAIT_MAX, "conns + the listener must fit one net_wait");
 
+/* Requests the server stopped watching before the engine reported their
+ * finish. Cancelled ones finish at the next step, so the table stays short;
+ * see Server.orphans. */
+#define MAX_ORPHANS (2 * MAX_CONNS)
+
 #define IN_CAP_INITIAL 4096
 #define IN_CAP_MAX     (HTTP_MAX_HEAD_BYTES + HTTP_MAX_BODY_BYTES)
 
@@ -200,6 +205,16 @@ typedef struct {
      * length), and a fresh allocation per token is a malloc on the hot path
      * for no reason -- the loop is single-threaded, so one is enough. */
     Buf           scratch;
+    /* ▶ THE SCHEDULER FREES A REQUEST ONLY WHEN A POLL HAS REPORTED ITS FINISH
+     * (or its id is resubmitted, which this server never does). A request
+     * whose client went away -- a disconnect, Lorren's STOP, a stream dropped
+     * past its pending cap -- is cancelled and its connection forgotten, so
+     * nothing would ever poll it again: its id, its token record and its
+     * output ring stayed in the engine for good (2026-11-25 audit, G-04). Its
+     * id is kept here instead, and polled each turn until the engine reports
+     * the finish, which is what releases it. */
+    uint64_t      orphans[MAX_ORPHANS];
+    int           n_orphans;
 } Server;
 
 /* ---- the buffer helpers ------------------------------------------------ */
@@ -265,12 +280,46 @@ static void buf_json_str(Buf* d, const char* s, size_t len) {
 
 /* ---- connections -------------------------------------------------------- */
 
+/* Hands a request the server will no longer poll to the orphan table. Called
+ * for every id the server stops watching early, whether or not the cancel
+ * found it live: one the engine finished in the last step but this server had
+ * not yet polled is just as unreclaimed. A full table (MAX_ORPHANS requests
+ * abandoned within one step) falls back to the old behaviour for the rest. */
+static void orphan_add(Server* sv, uint64_t id) {
+    if (sv->n_orphans < MAX_ORPHANS) sv->orphans[sv->n_orphans++] = id;
+}
+
+/* Polls every orphan once; drops the ones the engine has now released. Runs
+ * after a step, which is when a cancel takes effect. */
+static void reap_orphans(Server* sv) {
+    uint32_t sink[256];
+    for (int i = 0; i < sv->n_orphans;) {
+        int32_t f = STOKE_FINISH_NONE;
+        int32_t k = stoke_poll(sv->e, sv->orphans[i], sink, (int32_t)(sizeof sink / sizeof sink[0]),
+                               &f);
+        /* A finish means the poll drained it and the engine let it go; an
+         * error means the engine no longer knows the id at all. Either way
+         * there is nothing left to release. */
+        if (k < 0 || f != STOKE_FINISH_NONE) {
+            if (sv->verbose) {
+                fprintf(stderr, "stoke serve: id=%llu released after its client "
+                                "went away\n",
+                        (unsigned long long)sv->orphans[i]);
+            }
+            sv->orphans[i] = sv->orphans[--sv->n_orphans];
+            continue;
+        }
+        i++;
+    }
+}
+
 static void conn_release_request(Server* sv, Conn* c) {
     /* Cancel before freeing: the engine BORROWS prompt_ids, so freeing them
      * while a request is still live is a use-after-free inside the scheduler,
      * on a path only a client disconnect reaches. */
     if (c->req_id) {
         stoke_cancel(sv->e, c->req_id);
+        orphan_add(sv, c->req_id); /* or it is never released: G-04 */
         c->req_id = 0;
     }
     free(c->prompt_ids);
@@ -1794,7 +1843,9 @@ static void generation_failed(Server* sv, Conn* c, const char* why) {
 }
 
 static void service_generation(Server* sv) {
-    int any = 0;
+    /* An orphan needs a step too: its cancel takes effect at the next step
+     * boundary, and with no other traffic there would never be one. */
+    int any = sv->n_orphans > 0;
     for (int i = 0; i < MAX_CONNS; i++) {
         ConnState st = sv->conns[i].state;
         if (st == CONN_GEN || (st == CONN_STREAM && !sv->conns[i].stream_done)) {
@@ -1828,6 +1879,7 @@ static void service_generation(Server* sv) {
          * into an error the client sees as ours. Cancel and finish instead. */
         if (c->n_gen >= c->gen_cap) {
             stoke_cancel(sv->e, c->req_id);
+            orphan_add(sv, c->req_id); /* the finish below forgets the id */
             if (streaming) {
                 stream_final(sv, c, STOKE_FINISH_MAX_TOKENS);
             } else {
@@ -1869,6 +1921,8 @@ static void service_generation(Server* sv) {
             service_write(sv, c);
         }
     }
+
+    reap_orphans(sv);
 }
 
 static void reap_idle(Server* sv) {
@@ -2107,8 +2161,17 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
             }
             if (c->state == CONN_STREAM) {
                 if (!c->stream_done) generating = 1;
+                /* ▶ READ-POLLED ONLY WHILE GENERATING: that is when a closed
+                 * peer has a request left to cancel. Once the stream is done
+                 * there is nothing to cancel, and a client that pipelined its
+                 * next request would keep the socket readable -- its bytes are
+                 * only peeked -- so select() would return at once on every
+                 * turn and the loop would spin until the client read the rest
+                 * of this response (2026-11-25 audit, G-08). A done stream with
+                 * nothing left to send takes no slot, as before E-024. */
+                if (c->stream_done && c->out_sent >= c->out.len) continue;
                 w[n].s          = c->s;
-                w[n].want_read  = 1;
+                w[n].want_read  = !c->stream_done;
                 w[n].want_write = (c->out_sent < c->out.len);
                 w[n].can_read = w[n].can_write = 0;
                 wconn[n]        = i;
