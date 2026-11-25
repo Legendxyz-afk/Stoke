@@ -288,9 +288,11 @@ stoke_status stoke_step(stoke_engine* e, uint32_t* out_rows);
  * distinction matters because the loop above is "poll until finish != NONE": a
  * caller who ignored a failed `stoke_submit`, or mistyped an id, would otherwise
  * wait forever on 0/NONE, which is exactly what a live request that has not
- * produced yet looks like. A FINISHED request is NOT unknown -- it stays
- * pollable and keeps reporting its finish reason -- and neither is one
- * submitted but not yet stepped, which correctly reports 0/NONE. */
+ * produced yet looks like. A FINISHED request is NOT unknown -- once drained
+ * it leaves a bounded tombstone (the most recent 1024 finished requests) so it
+ * stays pollable and keeps reporting its finish reason until evicted or its id
+ * is reused -- and neither is one submitted but not yet stepped, which
+ * correctly reports 0/NONE. */
 int32_t stoke_poll(stoke_engine* e, uint64_t id, uint32_t* out, int32_t cap,
                    int32_t* finish);
 

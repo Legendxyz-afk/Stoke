@@ -77,6 +77,15 @@ struct Req {
     Req* all_next;
 };
 
+#define SCHED_TOMBSTONE_CAP  1024u
+#define SCHED_TOMBSTONE_HASH 2048u /* 2x cap, open-addressed i16 index */
+
+typedef struct {
+    u64         id;
+    SchedFinish finish;
+    bool        valid;
+} Tombstone;
+
 struct Sched {
     KvStore*  store;
     u32       max_ctx;
@@ -86,7 +95,19 @@ struct Sched {
     Req* waiting_tail;
     Req* running_head; /* arrival order, oldest first                      */
     Req* prefilling;   /* at most ONE (S1)                                 */
-    Req* all;          /* every live request, for lookup by id             */
+
+    /* Live + unpolled-finished requests, indexed by id in an open hash table
+     * (replaces the linear s->all list -- audit E-001). */
+    Req** buckets;
+    u32   n_buckets;
+    u32   n_reqs;
+
+    /* Bounded tombstone ring + O(1) index so finished-and-drained requests
+     * keep reporting their finish reason without leaking Req/gen/ring. */
+    Tombstone tomb_ring[SCHED_TOMBSTONE_CAP];
+    i16       tomb_hash[SCHED_TOMBSTONE_HASH];
+    u32       tomb_head;
+    u32       tomb_deleted;
 
     u64 next_arrival;
     u32  chunk;   /* SCHED_CHUNK_TOKENS, or STOKE_SCHED_CHUNK */
@@ -144,10 +165,119 @@ static void emit(Req* r, u32 id) {
     atomic_store_explicit(&r->ring_head, h + 1u, memory_order_release);
 }
 
+static u32 hash_id(u64 id) {
+    id ^= id >> 33;
+    id *= 0xff51afd7ed558ccdull;
+    id ^= id >> 33;
+    return (u32)id;
+}
+
+static void table_rehash(Sched* s, u32 new_cap) {
+    Req** nb = (Req**)xcalloc(new_cap, sizeof(Req*));
+    u32   mask = new_cap - 1u;
+    for (u32 i = 0; i < s->n_buckets; i++) {
+        Req* r = s->buckets[i];
+        while (r) {
+            Req* nxt = r->all_next;
+            u32  idx = hash_id(r->spec.id) & mask;
+            r->all_next = nb[idx];
+            nb[idx] = r;
+            r = nxt;
+        }
+    }
+    free(s->buckets);
+    s->buckets = nb;
+    s->n_buckets = new_cap;
+}
+
+static void table_insert(Sched* s, Req* r) {
+    if ((s->n_reqs + 1u) * 2u > s->n_buckets) {
+        table_rehash(s, s->n_buckets ? s->n_buckets * 2u : 64u);
+    }
+    u32 idx = hash_id(r->spec.id) & (s->n_buckets - 1u);
+    r->all_next = s->buckets[idx];
+    s->buckets[idx] = r;
+    s->n_reqs++;
+}
+
+static void table_remove(Sched* s, Req* r) {
+    if (!s->n_buckets) return;
+    u32   idx = hash_id(r->spec.id) & (s->n_buckets - 1u);
+    Req** pp = &s->buckets[idx];
+    while (*pp && *pp != r) pp = &(*pp)->all_next;
+    if (*pp) {
+        *pp = r->all_next;
+        r->all_next = NULL;
+        s->n_reqs--;
+    }
+}
+
 static Req* find(Sched* s, u64 id) {
-    for (Req* r = s->all; r; r = r->all_next)
+    if (!s->n_buckets) return NULL;
+    u32 idx = hash_id(id) & (s->n_buckets - 1u);
+    for (Req* r = s->buckets[idx]; r; r = r->all_next)
         if (r->spec.id == id) return r;
     return NULL;
+}
+
+static void tomb_rebuild(Sched* s) {
+    for (u32 i = 0; i < SCHED_TOMBSTONE_HASH; i++) s->tomb_hash[i] = -1;
+    s->tomb_deleted = 0;
+    u32 mask = SCHED_TOMBSTONE_HASH - 1u;
+    for (u32 i = 0; i < SCHED_TOMBSTONE_CAP; i++) {
+        if (!s->tomb_ring[i].valid) continue;
+        u32 slot = hash_id(s->tomb_ring[i].id) & mask;
+        while (s->tomb_hash[slot] >= 0) slot = (slot + 1u) & mask;
+        s->tomb_hash[slot] = (i16)i;
+    }
+}
+
+static Tombstone* tomb_find(Sched* s, u64 id) {
+    u32 mask = SCHED_TOMBSTONE_HASH - 1u;
+    u32 slot = hash_id(id) & mask;
+    for (u32 n = 0; n < SCHED_TOMBSTONE_HASH; n++) {
+        i16 idx = s->tomb_hash[slot];
+        if (idx == -1) return NULL;
+        if (idx >= 0 && s->tomb_ring[idx].valid && s->tomb_ring[idx].id == id)
+            return &s->tomb_ring[idx];
+        slot = (slot + 1u) & mask;
+    }
+    return NULL;
+}
+
+static void tomb_remove(Sched* s, u64 id) {
+    u32 mask = SCHED_TOMBSTONE_HASH - 1u;
+    u32 slot = hash_id(id) & mask;
+    for (u32 n = 0; n < SCHED_TOMBSTONE_HASH; n++) {
+        i16 idx = s->tomb_hash[slot];
+        if (idx == -1) return;
+        if (idx >= 0 && s->tomb_ring[idx].valid && s->tomb_ring[idx].id == id) {
+            s->tomb_ring[idx].valid = false;
+            s->tomb_hash[slot] = -2;
+            s->tomb_deleted++;
+            if (s->tomb_deleted > SCHED_TOMBSTONE_CAP / 2u) tomb_rebuild(s);
+            return;
+        }
+        slot = (slot + 1u) & mask;
+    }
+}
+
+static void tomb_add(Sched* s, u64 id, SchedFinish finish) {
+    tomb_remove(s, id);
+    u32 slot_idx = s->tomb_head;
+    if (s->tomb_ring[slot_idx].valid) {
+        tomb_remove(s, s->tomb_ring[slot_idx].id);
+    }
+    s->tomb_ring[slot_idx].id = id;
+    s->tomb_ring[slot_idx].finish = finish;
+    s->tomb_ring[slot_idx].valid = true;
+    s->tomb_head = (slot_idx + 1u) & (SCHED_TOMBSTONE_CAP - 1u);
+
+    u32 mask = SCHED_TOMBSTONE_HASH - 1u;
+    u32 h = hash_id(id) & mask;
+    while (s->tomb_hash[h] >= 0) h = (h + 1u) & mask;
+    if (s->tomb_hash[h] == -2 && s->tomb_deleted > 0) s->tomb_deleted--;
+    s->tomb_hash[h] = (i16)slot_idx;
 }
 
 /* ---- list surgery ------------------------------------------------------
@@ -262,6 +392,9 @@ Sched* sched_open(KvStore* store, u32 max_ctx, const SchedHost* host,
     s->max_ctx = max_ctx;
     s->host = *host;
     s->dedup = dedup_prefix;
+    s->n_buckets = 64u;
+    s->buckets = (Req**)xcalloc(s->n_buckets, sizeof(Req*));
+    for (u32 i = 0; i < SCHED_TOMBSTONE_HASH; i++) s->tomb_hash[i] = -1;
     pthread_mutex_init(&s->mu, NULL);
     return s;
 }
@@ -276,10 +409,13 @@ static void req_free(Req* r) {
 
 void sched_close(Sched* s) {
     if (!s) return;
-    Req* r = s->all;
-    while (r) { Req* n = r->all_next; req_free(r); r = n; }
+    for (u32 i = 0; i < s->n_buckets; i++) {
+        Req* r = s->buckets[i];
+        while (r) { Req* n = r->all_next; req_free(r); r = n; }
+    }
+    free(s->buckets);
     pthread_mutex_lock(&s->mu);
-    r = s->submitted;
+    Req* r = s->submitted;
     while (r) { Req* n = r->all_next; req_free(r); r = n; }
     pthread_mutex_unlock(&s->mu);
     pthread_mutex_destroy(&s->mu);
@@ -306,14 +442,24 @@ bool sched_submit(Sched* s, const SchedRequest* req) {
         return false;
     if (blocks_for_tokens(req->n_prompt + req->max_tokens) > cap) return false;
 
-    /* Duplicate ids are refused rather than tolerated: every lookup here is by
-     * id, so two live requests sharing one would make cancel, poll and progress
-     * all silently address whichever came first. */
+    /* Duplicate LIVE ids are refused rather than tolerated: every lookup here
+     * is by id, so two live requests sharing one would make cancel, poll and
+     * progress all silently address whichever came first. A finished id (either
+     * unpolled or tombstoned) is reclaimed and may be reused (audit E-002). */
     pthread_mutex_lock(&s->mu);
-    if (find(s, req->id)) { pthread_mutex_unlock(&s->mu); return false; }
+    Req* existing = find(s, req->id);
+    if (existing) {
+        if (existing->state != SCHED_FINISHED) {
+            pthread_mutex_unlock(&s->mu);
+            return false;
+        }
+        table_remove(s, existing);
+        req_free(existing);
+    }
     for (Req* q = s->submitted; q; q = q->all_next) {
         if (q->spec.id == req->id) { pthread_mutex_unlock(&s->mu); return false; }
     }
+    tomb_remove(s, req->id);
     Req* r = (Req*)xcalloc(1, sizeof(Req));
     r->spec = *req;
     r->state = SCHED_WAITING;
@@ -363,8 +509,7 @@ static void drain_submits(Sched* s) {
     while (rev) {
         Req* n = rev->all_next;
         rev->arrival = s->next_arrival++;
-        rev->all_next = s->all;
-        s->all = rev;
+        table_insert(s, rev);
         waiting_push_back(s, rev);
         rev = n;
     }
@@ -395,15 +540,29 @@ static void retire(Sched* s, Req* r, SchedFinish why) {
 }
 
 static void retire_cancelled(Sched* s) {
-    for (Req* r = s->all; r; r = r->all_next) {
-        if (r->cancel && r->state != SCHED_FINISHED) {
+    /* Walk only LIVE requests (prefilling, running, waiting) -- never retired
+     * ones (audit E-001). */
+    if (s->prefilling && s->prefilling->cancel) {
+        retire(s, s->prefilling, SCHED_FINISH_CANCELLED);
+    }
+    Req* r = s->running_head;
+    while (r) {
+        Req* nxt = r->next;
+        if (r->cancel) {
             /* Counted BEFORE retire() clears the state. S5 quantifies over
              * RUNNABLE decodes, and a request cancelled here stops being one
              * before any row is built -- so the sim needs to tell this apart
              * from a decode that was dropped. */
-            if (r->state == SCHED_RUNNING) s->st.cancelled_running++;
+            s->st.cancelled_running++;
             retire(s, r, SCHED_FINISH_CANCELLED);
         }
+        r = nxt;
+    }
+    r = s->waiting_head;
+    while (r) {
+        Req* nxt = r->next;
+        if (r->cancel) retire(s, r, SCHED_FINISH_CANCELLED);
+        r = nxt;
     }
 }
 
@@ -780,17 +939,28 @@ bool sched_pending(const Sched* s) {
 
 u32 sched_poll(Sched* s, u64 id, u32* out, u32 cap, SchedFinish* finish) {
     pthread_mutex_lock(&s->mu);
-    Req* r = find(s, id);
     if (finish) *finish = SCHED_FINISH_NONE;
-    if (!r) { pthread_mutex_unlock(&s->mu); return 0; }
+    Req* r = find(s, id);
+    if (!r) {
+        Tombstone* tb = tomb_find(s, id);
+        if (tb && finish) *finish = tb->finish;
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
     unsigned int h = atomic_load_explicit(&r->ring_head, memory_order_acquire);
     unsigned int t = atomic_load_explicit(&r->ring_tail, memory_order_relaxed);
     u32 got = 0;
     while (t != h && got < cap) out[got++] = r->ring[t++ & r->ring_mask];
     atomic_store_explicit(&r->ring_tail, t, memory_order_release);
     /* Reported only once the ring is DRAINED, so a consumer that stops at the
-     * first non-NONE cannot lose a trailing id. */
-    if (finish && r->state == SCHED_FINISHED && t == h) *finish = r->finish;
+     * first non-NONE cannot lose a trailing id. Once reported, reclaim the Req
+     * into a bounded tombstone so memory and hash size stay bounded. */
+    if (finish && r->state == SCHED_FINISHED && t == h) {
+        *finish = r->finish;
+        tomb_add(s, r->spec.id, r->finish);
+        table_remove(s, r);
+        req_free(r);
+    }
     pthread_mutex_unlock(&s->mu);
     return got;
 }
@@ -837,10 +1007,13 @@ u32 sched_progress(const Sched* s, u64 id) {
 }
 
 bool sched_known(const Sched* s, u64 id) {
-    /* Any state at all, retired included -- see sched.h for why that differs
-     * from sched_is_live by exactly one word. */
+    /* Any state at all, retired and tombstoned included -- see sched.h for why
+     * that differs from sched_is_live by exactly one word. */
     pthread_mutex_lock(&((Sched*)s)->mu);
-    if (find((Sched*)s, id)) { pthread_mutex_unlock(&((Sched*)s)->mu); return true; }
+    if (find((Sched*)s, id) || tomb_find((Sched*)s, id)) {
+        pthread_mutex_unlock(&((Sched*)s)->mu);
+        return true;
+    }
     bool queued = false;
     for (Req* q = s->submitted; q; q = q->all_next) {
         if (q->spec.id == id) { queued = true; break; }
