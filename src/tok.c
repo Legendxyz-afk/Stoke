@@ -1085,6 +1085,67 @@ static bool ignore_merges_whole_fragment(const Tok* t, const u8* bytes,
     return true;
 }
 
+typedef struct {
+    u32  sym;
+    u32  prev;
+    u32  next;
+    u32  ver;
+    bool alive;
+} BpeNode;
+
+typedef struct {
+    u32 rank;
+    u32 merged_id;
+    u32 left;
+    u32 right;
+    u32 left_ver;
+    u32 right_ver;
+} BpeHeapEntry;
+
+static inline bool bpe_heap_less(const BpeHeapEntry* a, const BpeHeapEntry* b) {
+    /* Leftmost position wins on equal rank -- matches the linear scan's
+     * strict `rank < best_rank` tie-break because node indices stay ordered. */
+    return a->rank < b->rank || (a->rank == b->rank && a->left < b->left);
+}
+
+static void bpe_heap_push(BpeHeapEntry** heap, u64* len, u64* cap,
+                          BpeHeapEntry e) {
+    if (*len == *cap) {
+        u64 ncap = (*cap == 0) ? 16u : (*cap * 2u);
+        *heap = (BpeHeapEntry*)xrealloc(*heap, (size_t)ncap * sizeof(BpeHeapEntry));
+        *cap = ncap;
+    }
+    u64 i = (*len)++;
+    BpeHeapEntry* h = *heap;
+    while (i > 0) {
+        u64 p = (i - 1u) >> 1;
+        if (!bpe_heap_less(&e, &h[p])) break;
+        h[i] = h[p];
+        i = p;
+    }
+    h[i] = e;
+}
+
+static BpeHeapEntry bpe_heap_pop(BpeHeapEntry* h, u64* len) {
+    BpeHeapEntry top = h[0];
+    u64 n = --(*len);
+    if (n > 0) {
+        BpeHeapEntry x = h[n];
+        u64 i = 0;
+        for (;;) {
+            u64 l = (i << 1) + 1u;
+            if (l >= n) break;
+            u64 r = l + 1u;
+            u64 c = (r < n && bpe_heap_less(&h[r], &h[l])) ? r : l;
+            if (!bpe_heap_less(&h[c], &x)) break;
+            h[i] = h[c];
+            i = c;
+        }
+        h[i] = x;
+    }
+    return top;
+}
+
 static void bpe_encode_fragment(const Tok* t, const u8* bytes, u64 nbytes,
                                  u32* ids, u32* n_out, u32 cap,
                                  u8* remap_scratch) {
@@ -1096,39 +1157,77 @@ static void bpe_encode_fragment(const Tok* t, const u8* bytes, u64 nbytes,
         return;
     }
 
-    u32* sym = (u32*)xcalloc(nbytes, sizeof(u32));
-    u64  sym_count = nbytes;
-    for (u64 i = 0; i < nbytes; i++) {
-        sym[i] = t->byte_to_id[bytes[i]];
+    if (nbytes == 1) {
+        put_id(ids, n_out, cap, t->byte_to_id[bytes[0]]);
+        return;
     }
 
-    for (;;) {
-        bool have_best = false;
-        u32  best_rank = 0;
-        u64  best_pos = 0;
-        u32  best_merged = 0;
-        for (u64 i = 0; i + 1 < sym_count; i++) {
+    BpeNode* nodes = (BpeNode*)xmalloc((size_t)nbytes * sizeof(BpeNode));
+    for (u64 i = 0; i < nbytes; i++) {
+        nodes[i].sym   = t->byte_to_id[bytes[i]];
+        nodes[i].prev  = (i == 0) ? UINT32_MAX : (u32)(i - 1u);
+        nodes[i].next  = (i + 1u == nbytes) ? UINT32_MAX : (u32)(i + 1u);
+        nodes[i].ver   = 0u;
+        nodes[i].alive = true;
+    }
+
+    u64           h_len = 0;
+    u64           h_cap = nbytes;
+    BpeHeapEntry* heap  = (BpeHeapEntry*)xmalloc((size_t)h_cap * sizeof(BpeHeapEntry));
+
+    for (u64 i = 0; i + 1 < nbytes; i++) {
+        u32 rank, merged_id;
+        if (mergemap_find(&t->merges, nodes[i].sym, nodes[i + 1].sym, &rank,
+                          &merged_id)) {
+            BpeHeapEntry e = {rank, merged_id, (u32)i, (u32)(i + 1u), 0u, 0u};
+            bpe_heap_push(&heap, &h_len, &h_cap, e);
+        }
+    }
+
+    while (h_len > 0) {
+        BpeHeapEntry top = bpe_heap_pop(heap, &h_len);
+        u32 left  = top.left;
+        u32 right = top.right;
+        if (!nodes[left].alive || !nodes[right].alive) continue;
+        if (nodes[left].next != right) continue;
+        if (nodes[left].ver != top.left_ver ||
+            nodes[right].ver != top.right_ver) {
+            continue;
+        }
+
+        nodes[left].sym = top.merged_id;
+        nodes[left].ver++;
+        u32 rnext = nodes[right].next;
+        nodes[left].next = rnext;
+        if (rnext != UINT32_MAX) nodes[rnext].prev = left;
+        nodes[right].alive = false;
+
+        u32 lprev = nodes[left].prev;
+        if (lprev != UINT32_MAX) {
             u32 rank, merged_id;
-            if (mergemap_find(&t->merges, sym[i], sym[i + 1], &rank,
-                               &merged_id)) {
-                if (!have_best || rank < best_rank) {
-                    have_best = true;
-                    best_rank = rank;
-                    best_pos = i;
-                    best_merged = merged_id;
-                }
+            if (mergemap_find(&t->merges, nodes[lprev].sym, nodes[left].sym,
+                              &rank, &merged_id)) {
+                BpeHeapEntry e = {rank, merged_id, lprev, left,
+                                  nodes[lprev].ver, nodes[left].ver};
+                bpe_heap_push(&heap, &h_len, &h_cap, e);
             }
         }
-        if (!have_best) break;
-        sym[best_pos] = best_merged;
-        for (u64 k = best_pos + 1; k + 1 < sym_count; k++) {
-            sym[k] = sym[k + 1];
+        if (rnext != UINT32_MAX) {
+            u32 rank, merged_id;
+            if (mergemap_find(&t->merges, nodes[left].sym, nodes[rnext].sym,
+                              &rank, &merged_id)) {
+                BpeHeapEntry e = {rank, merged_id, left, rnext,
+                                  nodes[left].ver, nodes[rnext].ver};
+                bpe_heap_push(&heap, &h_len, &h_cap, e);
+            }
         }
-        sym_count--;
     }
 
-    for (u64 i = 0; i < sym_count; i++) put_id(ids, n_out, cap, sym[i]);
-    free(sym);
+    for (u32 i = 0; i != UINT32_MAX; i = nodes[i].next) {
+        put_id(ids, n_out, cap, nodes[i].sym);
+    }
+    free(heap);
+    free(nodes);
 }
 
 /* ===========================================================================
