@@ -17,6 +17,7 @@
 #include "tok.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1591,14 +1592,25 @@ static void finish_stdout_or_fatal(void) {
  * server does: `stoke serve` is the entry point a person runs by hand, and an
  * exit code with a printed usage line is more use than an abort.
  */
+static int parse_u64_arg(const char* s, u64 min_v, u64 max_v, u64* out) {
+    if (!s || !s[0] || s[0] == '-' || s[0] == '+') return -1;
+    errno = 0;
+    char* end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return -1;
+    if ((u64)v < min_v || (u64)v > max_v) return -1;
+    *out = (u64)v;
+    return 0;
+}
+
 static int cmd_serve(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr,
                 "usage: stoke serve <model.gguf> [--host A] [--port P] "
                 "[--ctx N] [--seqs N] [--threads N] [--kv q8] "
                 "[--max-requests N] [--max-seconds N] [--idle-timeout N] "
-                "[--sse-ping-ms N] "
-                "[--sse-max-pending BYTES] [-v]\n");
+                "[--sse-ping-ms N] [--sse-max-pending BYTES] "
+                "[--sse-send-buffer BYTES] [-v]\n");
         return 2;
     }
 
@@ -1616,17 +1628,54 @@ static int cmd_serve(int argc, char** argv) {
         int         has_next = (i + 1 < argc);
         if (strcmp(a, "-v") == 0) {
             so.verbose = 1;
-        } else if (strcmp(a, "--host") == 0 && has_next) {
+            continue;
+        }
+        int needs_val =
+            (strcmp(a, "--host") == 0 || strcmp(a, "--port") == 0 ||
+             strcmp(a, "--ctx") == 0 || strcmp(a, "--seqs") == 0 ||
+             strcmp(a, "--threads") == 0 || strcmp(a, "--kv") == 0 ||
+             strcmp(a, "--max-requests") == 0 ||
+             strcmp(a, "--sse-ping-ms") == 0 ||
+             strcmp(a, "--sse-max-pending") == 0 ||
+             strcmp(a, "--idle-timeout") == 0 ||
+             strcmp(a, "--max-seconds") == 0 ||
+             strcmp(a, "--sse-send-buffer") == 0);
+        if (needs_val && !has_next) {
+            fprintf(stderr, "stoke serve: '%s' requires an argument\n", a);
+            return 2;
+        }
+        u64 val = 0;
+        if (strcmp(a, "--host") == 0) {
             so.bind_addr = argv[++i];
-        } else if (strcmp(a, "--port") == 0 && has_next) {
-            so.port = (u16)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--ctx") == 0 && has_next) {
-            eo.max_ctx = (u32)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--seqs") == 0 && has_next) {
-            eo.max_seqs = (u32)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--threads") == 0 && has_next) {
-            eo.n_threads = (u32)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--kv") == 0 && has_next) {
+        } else if (strcmp(a, "--port") == 0) {
+            if (parse_u64_arg(argv[++i], 0, 65535, &val) != 0) {
+                fprintf(stderr, "stoke serve: --port must be 0..65535, got '%s'\n",
+                        argv[i]);
+                return 2;
+            }
+            so.port = (u16)val;
+        } else if (strcmp(a, "--ctx") == 0) {
+            if (parse_u64_arg(argv[++i], 0, UINT32_MAX, &val) != 0) {
+                fprintf(stderr, "stoke serve: --ctx must be a non-negative integer, got '%s'\n",
+                        argv[i]);
+                return 2;
+            }
+            eo.max_ctx = (u32)val;
+        } else if (strcmp(a, "--seqs") == 0) {
+            if (parse_u64_arg(argv[++i], 0, UINT32_MAX, &val) != 0) {
+                fprintf(stderr, "stoke serve: --seqs must be a non-negative integer, got '%s'\n",
+                        argv[i]);
+                return 2;
+            }
+            eo.max_seqs = (u32)val;
+        } else if (strcmp(a, "--threads") == 0) {
+            if (parse_u64_arg(argv[++i], 0, 1024, &val) != 0) {
+                fprintf(stderr, "stoke serve: --threads must be 0..1024, got '%s'\n",
+                        argv[i]);
+                return 2;
+            }
+            eo.n_threads = (u32)val;
+        } else if (strcmp(a, "--kv") == 0) {
             const char* v = argv[++i];
             if (strcmp(v, "q8") == 0) {
                 eo.kv_q8 = 1;
@@ -1634,18 +1683,48 @@ static int cmd_serve(int argc, char** argv) {
                 fprintf(stderr, "stoke serve: --kv takes f32 or q8\n");
                 return 2;
             }
-        } else if (strcmp(a, "--max-requests") == 0 && has_next) {
-            so.max_requests = (int)strtol(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--sse-ping-ms") == 0 && has_next) {
-            so.sse_ping_ms = (int)strtol(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--sse-max-pending") == 0 && has_next) {
-            so.sse_max_pending = (size_t)strtoull(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--idle-timeout") == 0 && has_next) {
-            so.idle_timeout_secs = (int)strtol(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--max-seconds") == 0 && has_next) {
-            so.max_seconds = (int)strtol(argv[++i], NULL, 10);
-        } else if (strcmp(a, "--sse-send-buffer") == 0 && has_next) {
-            so.sse_send_buffer = (int)strtol(argv[++i], NULL, 10);
+        } else if (strcmp(a, "--max-requests") == 0) {
+            if (parse_u64_arg(argv[++i], 0, INT_MAX, &val) != 0) {
+                fprintf(stderr, "stoke serve: --max-requests must be 0..%d, got '%s'\n",
+                        INT_MAX, argv[i]);
+                return 2;
+            }
+            so.max_requests = (int)val;
+        } else if (strcmp(a, "--sse-ping-ms") == 0) {
+            if (parse_u64_arg(argv[++i], 0, INT_MAX, &val) != 0) {
+                fprintf(stderr, "stoke serve: --sse-ping-ms must be 0..%d, got '%s'\n",
+                        INT_MAX, argv[i]);
+                return 2;
+            }
+            so.sse_ping_ms = (int)val;
+        } else if (strcmp(a, "--sse-max-pending") == 0) {
+            if (parse_u64_arg(argv[++i], 0, SIZE_MAX, &val) != 0) {
+                fprintf(stderr, "stoke serve: --sse-max-pending must be a non-negative integer, got '%s'\n",
+                        argv[i]);
+                return 2;
+            }
+            so.sse_max_pending = (size_t)val;
+        } else if (strcmp(a, "--idle-timeout") == 0) {
+            if (parse_u64_arg(argv[++i], 0, INT_MAX, &val) != 0) {
+                fprintf(stderr, "stoke serve: --idle-timeout must be 0..%d, got '%s'\n",
+                        INT_MAX, argv[i]);
+                return 2;
+            }
+            so.idle_timeout_secs = (int)val;
+        } else if (strcmp(a, "--max-seconds") == 0) {
+            if (parse_u64_arg(argv[++i], 0, INT_MAX, &val) != 0) {
+                fprintf(stderr, "stoke serve: --max-seconds must be 0..%d, got '%s'\n",
+                        INT_MAX, argv[i]);
+                return 2;
+            }
+            so.max_seconds = (int)val;
+        } else if (strcmp(a, "--sse-send-buffer") == 0) {
+            if (parse_u64_arg(argv[++i], 0, INT_MAX, &val) != 0) {
+                fprintf(stderr, "stoke serve: --sse-send-buffer must be 0..%d, got '%s'\n",
+                        INT_MAX, argv[i]);
+                return 2;
+            }
+            so.sse_send_buffer = (int)val;
         } else {
             fprintf(stderr, "stoke serve: unknown argument '%s'\n", a);
             return 2;
@@ -1853,7 +1932,7 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "serve") == 0) {
         return cmd_serve(argc, argv);
     }
-    fatal("unknown command '%s' (commands: info, tokenize, run, batch, serve)",
+    fatal("unknown command '%s' (commands: info, tokenize, run, batch, serve, bench)",
           argv[1]);
     return 1; /* unreachable */
 }
