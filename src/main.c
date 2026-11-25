@@ -482,6 +482,32 @@ static void cmd_tokenize_roundtrip(const char* model_path,
  * ===========================================================================
  */
 
+/* A numeric flag is parsed WHOLE or refused (audit E-038, items 5 and 6).
+ * strtoll / strtod with a NULL end pointer read "12abc" as 12 and "0,7" -- a
+ * decimal comma -- as 0, so `--temp 0,7` ran greedy without a word. The range
+ * checks at each call site stay; these only make sure the number they check is
+ * the one that was typed. strtod's "nan"/"inf" spellings get through here and
+ * fail those range checks. */
+static long long cli_ll(const char* who, const char* flag, const char* s) {
+    errno = 0;
+    char*     end = NULL;
+    long long v   = strtoll(s, &end, 10);
+    if (!s[0] || end == s || *end != '\0' || errno == ERANGE) {
+        fatal("%s: %s wants a whole number, got '%s'", who, flag, s);
+    }
+    return v;
+}
+
+static double cli_d(const char* who, const char* flag, const char* s) {
+    errno = 0;
+    char*  end = NULL;
+    double v   = strtod(s, &end);
+    if (!s[0] || end == s || *end != '\0' || errno == ERANGE) {
+        fatal("%s: %s wants a number, got '%s'", who, flag, s);
+    }
+    return v;
+}
+
 static void cmd_run(int argc, char** argv) {
     if (argc < 3) {
         fatal("usage: stoke run <model.gguf> [--raw] [-n N] "
@@ -531,7 +557,7 @@ static void cmd_run(int argc, char** argv) {
             raw = true;
         } else if (strcmp(argv[i], "-n") == 0) {
             if (i + 1 >= argc) fatal("stoke run: -n needs an argument");
-            n_long = strtoll(argv[++i], NULL, 10);
+            n_long = cli_ll("stoke run", "-n", argv[++i]);
         } else if (strcmp(argv[i], "-p") == 0) {
             if (i + 1 >= argc) fatal("stoke run: -p needs an argument");
             prompt_text = argv[++i];
@@ -547,7 +573,7 @@ static void cmd_run(int argc, char** argv) {
             report_timing = true;
         } else if (strcmp(argv[i], "--threads") == 0) {
             if (i + 1 >= argc) fatal("stoke run: --threads needs an argument");
-            threads_long = strtoll(argv[++i], NULL, 10);
+            threads_long = cli_ll("stoke run", "--threads", argv[++i]);
             if (threads_long < 0 || threads_long > 1024) {
                 fatal("stoke run: --threads %lld out of range [0,1024] "
                       "(0 = the measured default)", threads_long);
@@ -556,7 +582,7 @@ static void cmd_run(int argc, char** argv) {
             if (i + 1 >= argc) {
                 fatal("stoke run: --probe-pos needs an argument");
             }
-            probe_pos_long = strtoll(argv[++i], NULL, 10);
+            probe_pos_long = cli_ll("stoke run", "--probe-pos", argv[++i]);
         } else if (strcmp(argv[i], "--probe-all") == 0) {
             probe_all_flag = true;
         } else if (strcmp(argv[i], "--kv") == 0) {
@@ -567,13 +593,13 @@ static void cmd_run(int argc, char** argv) {
             else fatal("stoke run: --kv '%s' -- expected f32 or q8", w);
         } else if (strcmp(argv[i], "--temp") == 0) {
             if (i + 1 >= argc) fatal("stoke run: --temp needs a number");
-            double v = strtod(argv[++i], NULL);
+            double v = cli_d("stoke run", "--temp", argv[++i]);
             if (!(v >= 0.0 && v <= 100.0))
                 fatal("stoke run: --temp %g out of range [0,100]", v);
             samp.temperature = (f32)v;
         } else if (strcmp(argv[i], "--top-k") == 0) {
             if (i + 1 >= argc) fatal("stoke run: --top-k needs a count");
-            long long v = strtoll(argv[++i], NULL, 10);
+            long long v = cli_ll("stoke run", "--top-k", argv[++i]);
             /* Any count: sample.c honours a top_k above its 512 fast path
              * exactly since audit 2026-11-12 (E-008), and 0 -- or anything
              * past the vocabulary -- means no truncation by rank. */
@@ -583,19 +609,19 @@ static void cmd_run(int argc, char** argv) {
             samp.top_k = (u32)v;
         } else if (strcmp(argv[i], "--top-p") == 0) {
             if (i + 1 >= argc) fatal("stoke run: --top-p needs a number");
-            double v = strtod(argv[++i], NULL);
+            double v = cli_d("stoke run", "--top-p", argv[++i]);
             if (!(v >= 0.0 && v <= 1.0))
                 fatal("stoke run: --top-p %g out of range [0,1]", v);
             samp.top_p = (f32)v;
         } else if (strcmp(argv[i], "--repeat-penalty") == 0) {
             if (i + 1 >= argc) fatal("stoke run: --repeat-penalty needs a number");
-            double v = strtod(argv[++i], NULL);
+            double v = cli_d("stoke run", "--repeat-penalty", argv[++i]);
             if (!(v > 0.0 && v <= 100.0))
                 fatal("stoke run: --repeat-penalty %g out of range (0,100]", v);
             samp.repeat_penalty = (f32)v;
         } else if (strcmp(argv[i], "--seed") == 0) {
             if (i + 1 >= argc) fatal("stoke run: --seed needs a number");
-            long long v = strtoll(argv[++i], NULL, 10);
+            long long v = cli_ll("stoke run", "--seed", argv[++i]);
             /* Negative is refused rather than read as llama.cpp's "pick one for
              * me": a seed exists so an answer can be reproduced, and quietly
              * choosing one the caller never sees defeats the only parameter
@@ -908,7 +934,7 @@ static void cmd_bench_serve(int argc, char** argv) {
              * value, so a squeezed run cannot be mistaken for a normal one. */
             if (i + 1 >= argc)
                 fatal("stoke bench --serve: --pool-blocks needs a count");
-            pool_blocks_long = strtoll(argv[++i], NULL, 10);
+            pool_blocks_long = cli_ll("stoke bench --serve", "--pool-blocks", argv[++i]);
         } else if (strcmp(argv[i], "--ids") == 0) {
             if (i + 1 >= argc)
                 fatal("stoke bench --serve: --ids needs a file path");
@@ -926,7 +952,7 @@ static void cmd_bench_serve(int argc, char** argv) {
             const char* flag = argv[i];
             if (i + 1 >= argc)
                 fatal("stoke bench --serve: %s needs an argument", flag);
-            long long v = strtoll(argv[++i], NULL, 10);
+            long long v = cli_ll("stoke bench --serve", flag, argv[++i]);
             if (strcmp(flag, "-n") == 0)             n_long = v;
             else if (strcmp(flag, "--seqs") == 0)    seqs_long = v;
             else if (strcmp(flag, "--ctx") == 0)     ctx_long = v;
@@ -952,6 +978,19 @@ static void cmd_bench_serve(int argc, char** argv) {
     if (seqs_long < 0 || seqs_long > BATCH_MAX_SEQS)
         fatal("stoke bench --serve: --seqs %lld out of range [0,%d]",
               seqs_long, BATCH_MAX_SEQS);
+    /* E-038.6: these three were never range-checked. A negative --stagger
+     * submitted one request and then spun to the step budget and reported a
+     * livelock; --threads -1 cast to 4,294,967,295; --ctx past u32 wrapped. */
+    if (ctx_long < 0 || ctx_long > (long long)UINT32_MAX)
+        fatal("stoke bench --serve: --ctx %lld out of range", ctx_long);
+    if (threads_long < 0 || threads_long > (long long)POOL_MAX_THREADS)
+        fatal("stoke bench --serve: --threads %lld out of range [0,%u]",
+              threads_long, (unsigned)POOL_MAX_THREADS);
+    if (stagger_long < 0)
+        fatal("stoke bench --serve: --stagger %lld must be 0 or more", stagger_long);
+    if (pool_blocks_long < 0)
+        fatal("stoke bench --serve: --pool-blocks %lld must be 0 or more",
+              pool_blocks_long);
 
     u32 n_gen = (u32)n_long;
     u32 n_seq = (seqs_long > 0) ? (u32)seqs_long : n_src;
@@ -1362,7 +1401,7 @@ static void cmd_batch(int argc, char** argv) {
                    strcmp(argv[i], "--threads") == 0) {
             const char* flag = argv[i];
             if (i + 1 >= argc) fatal("stoke batch: %s needs an argument", flag);
-            long long v = strtoll(argv[++i], NULL, 10);
+            long long v = cli_ll("stoke batch", flag, argv[++i]);
             if (strcmp(flag, "-n") == 0)             n_long = v;
             else if (strcmp(flag, "--seqs") == 0)    seqs_long = v;
             else if (strcmp(flag, "--ctx") == 0)     ctx_long = v;
@@ -1808,8 +1847,8 @@ int main(int argc, char** argv) {
                 if ((strcmp(argv[i], "--cycles") == 0 ||
                      strcmp(argv[i], "--seqs") == 0) && i + 1 < argc) {
                     const char* flag = argv[i];
-                    long v = strtol(argv[++i], NULL, 10);
-                    if (v <= 0) {
+                    long long v = cli_ll("stoke bench --matvec-batch", flag, argv[++i]);
+                    if (v <= 0 || v > (long long)UINT32_MAX) {
                         fatal("stoke bench --matvec-batch: %s must be "
                               "positive, got '%s'", flag, argv[i]);
                     }
@@ -1841,8 +1880,8 @@ int main(int argc, char** argv) {
         int jsonl = 0;
         for (int i = 4; i < argc; i++) {
             if (strcmp(argv[i], "--reps") == 0 && i + 1 < argc) {
-                long v = strtol(argv[++i], NULL, 10);
-                if (v <= 0) {
+                long long v = cli_ll("stoke bench", "--reps", argv[++i]);
+                if (v <= 0 || v > (long long)UINT32_MAX) {
                     fatal("stoke bench: --reps must be positive, got '%s'",
                           argv[i]);
                 }
