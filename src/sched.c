@@ -424,9 +424,11 @@ void sched_close(Sched* s) {
     free(s);
 }
 
-bool sched_submit(Sched* s, const SchedRequest* req) {
-    if (!req || req->n_prompt == 0 || req->max_tokens == 0) return false;
-    if ((u64)req->n_prompt + req->max_tokens > (u64)s->max_ctx) return false;
+SchedSubmitStatus sched_submit_ex(Sched* s, const SchedRequest* req) {
+    if (!req || req->n_prompt == 0 || req->max_tokens == 0)
+        return SCHED_SUBMIT_INVALID;
+    if ((u64)req->n_prompt + req->max_tokens > (u64)s->max_ctx)
+        return SCHED_SUBMIT_TOO_LONG;
 
     /* ▶ REFUSED AT THE DOOR IF IT COULD NEVER CLEAR THE WATERMARK ON AN EMPTY
      * POOL, and this is a LIVELOCK fix rather than tidiness. Admission needs
@@ -439,8 +441,9 @@ bool sched_submit(Sched* s, const SchedRequest* req) {
      * ceiling: unreachable-and-loud beats unreachable-and-silent. */
     u32 cap = bp_capacity(kv_store_pool(s->store));
     if ((u64)blocks_for_tokens(req->n_prompt) + SCHED_W_FLOOR > (u64)cap)
-        return false;
-    if (blocks_for_tokens(req->n_prompt + req->max_tokens) > cap) return false;
+        return SCHED_SUBMIT_TOO_LONG;
+    if (blocks_for_tokens(req->n_prompt + req->max_tokens) > cap)
+        return SCHED_SUBMIT_TOO_LONG;
 
     /* Duplicate LIVE ids are refused rather than tolerated: every lookup here
      * is by id, so two live requests sharing one would make cancel, poll and
@@ -451,13 +454,16 @@ bool sched_submit(Sched* s, const SchedRequest* req) {
     if (existing) {
         if (existing->state != SCHED_FINISHED) {
             pthread_mutex_unlock(&s->mu);
-            return false;
+            return SCHED_SUBMIT_DUPLICATE_ID;
         }
         table_remove(s, existing);
         req_free(existing);
     }
     for (Req* q = s->submitted; q; q = q->all_next) {
-        if (q->spec.id == req->id) { pthread_mutex_unlock(&s->mu); return false; }
+        if (q->spec.id == req->id) {
+            pthread_mutex_unlock(&s->mu);
+            return SCHED_SUBMIT_DUPLICATE_ID;
+        }
     }
     tomb_remove(s, req->id);
     Req* r = (Req*)xcalloc(1, sizeof(Req));
@@ -469,7 +475,11 @@ bool sched_submit(Sched* s, const SchedRequest* req) {
     r->all_next = s->submitted;
     s->submitted = r;
     pthread_mutex_unlock(&s->mu);
-    return true;
+    return SCHED_SUBMIT_OK;
+}
+
+bool sched_submit(Sched* s, const SchedRequest* req) {
+    return sched_submit_ex(s, req) == SCHED_SUBMIT_OK;
 }
 
 bool sched_cancel(Sched* s, u64 id) {
@@ -646,12 +656,19 @@ static void admit_if_possible(Sched* s) {
 
     Req* r = s->waiting_head;
     u32  need = blocks_for_tokens(r->target ? r->target : r->spec.n_prompt);
-    u32  w = SCHED_W_PER_RUNNING * running_count(s);
+    u32  n_run = running_count(s);
+    u32  w = SCHED_W_PER_RUNNING * n_run;
     if (w < SCHED_W_FLOOR) w = SCHED_W_FLOOR;
+    u32  cap = bp_capacity(kv_store_pool(s->store));
     /* THE WATERMARK LIVES HERE, not in the pool. A pool-level reserve cannot be
      * honoured once sequences grow past their own, so this is a policy checked
-     * against the live free count, with preemption as the backstop. */
-    if (kv_store_free_blocks(s->store) < need + w) return;
+     * against the live free count, with preemption as the backstop.
+     *
+     * Exception (audit E-003): if a preempted request's target has grown past
+     * (cap - W), it can never clear W even on an empty pool. Once nothing else
+     * is running (n_run == 0), admit it alone so it cannot livelock WAITING. */
+    u32  req_free = (n_run == 0 && need + w > cap) ? need : (need + w);
+    if (kv_store_free_blocks(s->store) < req_free) return;
 
     Kv* kv = kv_open_in_partial(s->store,
                                 r->spec.n_prompt + r->spec.max_tokens);

@@ -242,8 +242,15 @@ stoke_engine* stoke_open_abi(const char* gguf_path, const stoke_open_opts* opts,
                   model_max_ctx(model));
         }
 
+        u32 ctx_blocks  = kv_blocks_for_ctx(ctx);
+        u32 pool_blocks = max_seqs * ctx_blocks;
+        /* Ensure even max_seqs=1 can clear SCHED_W_FLOOR for any valid prompt
+         * up to ctx - max_tokens (audit E-003). */
+        if (pool_blocks < ctx_blocks + SCHED_W_FLOOR) {
+            pool_blocks = ctx_blocks + SCHED_W_FLOOR;
+        }
         store = kv_store_open(model_n_layer(model),
-                              max_seqs * kv_blocks_for_ctx(ctx),
+                              pool_blocks,
                               model_n_head_kv(model), model_head_dim(model),
                               kv_q8 ? KV_Q8_0 : KV_F32);
         host  = serve_host_open(model);
@@ -650,7 +657,8 @@ stoke_status stoke_submit(stoke_engine* e, const stoke_request* req) {
         }
     }
 
-    bool accepted = sched_submit(e->sched, &sr);
+    SchedSubmitStatus sres = sched_submit_ex(e->sched, &sr);
+    bool accepted = (sres == SCHED_SUBMIT_OK);
 
     /* ▶ QUEUED ONLY AFTER THE SCHEDULER ACCEPTED IT, so a rejected submit
      * leaves nothing behind to be matched by a later request that happens to
@@ -671,6 +679,14 @@ stoke_status stoke_submit(stoke_engine* e, const stoke_request* req) {
         pthread_mutex_unlock(&e->pend_mu);
     }
     if (!accepted) {
+        if (sres == SCHED_SUBMIT_TOO_LONG) {
+            return fail(STOKE_ERR_TOO_LONG,
+                        "stoke_submit: request exceeds the KV pool capacity");
+        }
+        if (sres == SCHED_SUBMIT_INVALID) {
+            return fail(STOKE_ERR_INVALID_ARG,
+                        "stoke_submit: invalid request parameters");
+        }
         return fail(STOKE_ERR_DUPLICATE_ID,
                     "stoke_submit: an id already live was submitted again");
     }

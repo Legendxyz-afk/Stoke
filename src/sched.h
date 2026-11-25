@@ -167,7 +167,15 @@ void   sched_close(Sched* s);
  * called from the stepping thread is much less useful -- so the implementation
  * is what has to catch up: lock the all-list (find(), drain_submits, and the
  * duplicate check), rather than narrow stoke.h. */
-bool sched_submit(Sched* s, const SchedRequest* req);
+typedef enum {
+    SCHED_SUBMIT_OK = 0,
+    SCHED_SUBMIT_INVALID,
+    SCHED_SUBMIT_TOO_LONG,
+    SCHED_SUBMIT_DUPLICATE_ID
+} SchedSubmitStatus;
+
+SchedSubmitStatus sched_submit_ex(Sched* s, const SchedRequest* req);
+bool              sched_submit(Sched* s, const SchedRequest* req);
 
 /* Marks a request cancelled. Takes effect at the next step boundary, in ANY
  * state, and frees every block it holds (S8). Returns false for an id that is
