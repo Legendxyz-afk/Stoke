@@ -151,6 +151,10 @@ NetSock net_listen(const char* bind_addr, u16 port, int backlog) {
      * and hand away the port. */
     int on = 1;
     setsockopt(SOCKH(s), SOL_SOCKET, SO_REUSEADDR, (const void*)&on, sizeof on);
+#else
+    BOOL excl = 1;
+    setsockopt(SOCKH(s), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+               (const char*)&excl, sizeof excl);
 #endif
 
     struct sockaddr_in a;
@@ -339,6 +343,12 @@ int net_wait(NetWait* w, int n, int timeout_ms) {
     int any  = 0;
     for (int i = 0; i < n; i++) {
         if (w[i].s == NET_INVALID_SOCK) continue;
+#ifndef _WIN32
+        if ((int)SOCKH(w[i].s) >= FD_SETSIZE) {
+            set_err_str("net_wait", "socket descriptor exceeds FD_SETSIZE");
+            return NET_ERR;
+        }
+#endif
         if (w[i].want_read) {
             FD_SET(SOCKH(w[i].s), &rd);
             any = 1;

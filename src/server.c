@@ -173,7 +173,7 @@ typedef struct {
     size_t pend_len;
     double last_out_ms; /* for the heartbeat: when we last put bytes out */
 
-    time_t last_active;
+    double last_active_ms;
 } Conn;
 
 typedef struct {
@@ -938,7 +938,14 @@ static int parse_body(Server* sv, Conn* c, const HttpRequest* r, JsonDoc* d,
     c->model[0]           = '\0';
     if (model && model->type == JSON_STR) {
         i64 mn = json_string(body, model, c->model, sizeof c->model - 1);
-        if (mn >= 0 && (size_t)mn < sizeof c->model) c->model[mn] = '\0';
+        if (mn >= 0) {
+            size_t len = (size_t)mn < sizeof c->model ? (size_t)mn
+                                                     : sizeof c->model - 1;
+            if ((size_t)mn >= sizeof c->model) {
+                len = json_utf8_complete_prefix(c->model, len);
+            }
+            c->model[len] = '\0';
+        }
     }
     if (c->model[0] == '\0') snprintf(c->model, sizeof c->model, "stoke");
 
@@ -1548,8 +1555,28 @@ static int refused_web_request(const Server* sv, const HttpRequest* r,
     return host && !http_host_is_loopback(host, len);
 }
 
+static int count_host_headers(const HttpRequest* r, const char* buf) {
+    int count = 0;
+    for (u32 k = 0; k < r->n_headers; k++) {
+        const HttpHeader* h = &r->headers[k];
+        if (h->name_len != 4) continue;
+        const char* p = buf + h->name_off;
+        if ((p[0] | 32) == 'h' && (p[1] | 32) == 'o' &&
+            (p[2] | 32) == 's' && (p[3] | 32) == 't') {
+            count++;
+        }
+    }
+    return count;
+}
+
 static void handle_request(Server* sv, Conn* c, const HttpRequest* r) {
     c->keep_alive = r->keep_alive;
+
+    if (r->http_minor >= 1 && count_host_headers(r, c->in) != 1) {
+        respond_error(c, 400, "invalid_request_error",
+                      "HTTP/1.1 requires exactly one Host header");
+        return;
+    }
 
     if (refused_web_request(sv, r, c->in)) {
         respond_error(c, 403, "invalid_request_error",
@@ -1647,7 +1674,7 @@ static void service_read(Server* sv, Conn* c) {
         return;
     } else {
         c->in_len += (size_t)n;
-        c->last_active = time(NULL);
+        c->last_active_ms = now_ms();
     }
 
     HttpRequest r;
@@ -1709,9 +1736,9 @@ static void service_write(Server* sv, Conn* c) {
 
     /* Fully drained. Rewound rather than freed: a stream's next token reuses
      * the allocation instead of asking the allocator once per token. */
-    c->out.len     = 0;
-    c->out_sent    = 0;
-    c->last_active = time(NULL);
+    c->out.len        = 0;
+    c->out_sent       = 0;
+    c->last_active_ms = now_ms();
 
     /* A stream that has not sent its sentinel is not a finished request, no
      * matter how empty its buffer is right now. */
@@ -1845,7 +1872,7 @@ static void service_generation(Server* sv) {
 }
 
 static void reap_idle(Server* sv) {
-    time_t now = time(NULL);
+    double now = now_ms();
     for (int i = 0; i < MAX_CONNS; i++) {
         Conn* c = &sv->conns[i];
         /* ▶▶▶ ONLY CONN_READ IS EVER IDLE, AND THE OTHERS ARE NOT A MATTER OF
@@ -1882,7 +1909,9 @@ static void reap_idle(Server* sv) {
 #else
         if (c->state != CONN_READ) continue;
 #endif
-        if (now - c->last_active > sv->idle_secs) conn_close(sv, c);
+        if (now - c->last_active_ms > (double)sv->idle_secs * 1000.0) {
+            conn_close(sv, c);
+        }
     }
 }
 
@@ -1954,7 +1983,12 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
         stoke_close(sv.e);
         return 1;
     }
-    net_set_nonblocking(lis);
+    if (net_set_nonblocking(lis) != 0) {
+        fprintf(stderr, "stoke serve: %s\n", net_error());
+        net_close(lis);
+        stoke_close(sv.e);
+        return 1;
+    }
 
 #ifdef STOKE_MUT_REAP_WRITE
     fprintf(stderr, "stoke serve: MUTANT BUILD -- STOKE_MUT_REAP_WRITE "
@@ -2105,25 +2139,29 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
             if (w[0].can_read) {
                 NetSock cs = net_accept(lis);
                 if (cs != NET_INVALID_SOCK) {
-                    net_set_nonblocking(cs);
-                    net_set_nodelay(cs);
-                    if (sv.send_buffer > 0) {
-                        net_set_send_buffer(cs, sv.send_buffer);
+                    if (net_set_nonblocking(cs) != 0) {
+                        net_close(cs);
+                    } else {
+                        net_set_nodelay(cs);
+                        if (sv.send_buffer > 0) {
+                            net_set_send_buffer(cs, sv.send_buffer);
+                        }
+                        for (int i = 0; i < MAX_CONNS; i++) {
+                            if (sv.conns[i].state != CONN_FREE) continue;
+                            Conn* c = &sv.conns[i];
+                            memset(c, 0, sizeof *c);
+                            c->s              = cs;
+                            c->state          = CONN_READ;
+                            c->keep_alive     = 1;
+                            c->last_active_ms = now_ms();
+                            cs                = NET_INVALID_SOCK;
+                            break;
+                        }
+                        /* No slot after all (a race with our own count):
+                         * refuse by closing rather than leaking the
+                         * descriptor. */
+                        net_close(cs);
                     }
-                    for (int i = 0; i < MAX_CONNS; i++) {
-                        if (sv.conns[i].state != CONN_FREE) continue;
-                        Conn* c = &sv.conns[i];
-                        memset(c, 0, sizeof *c);
-                        c->s           = cs;
-                        c->state       = CONN_READ;
-                        c->keep_alive  = 1;
-                        c->last_active = time(NULL);
-                        cs             = NET_INVALID_SOCK;
-                        break;
-                    }
-                    /* No slot after all (a race with our own count): refuse by
-                     * closing rather than leaking the descriptor. */
-                    net_close(cs);
                 }
             }
         }
