@@ -99,6 +99,11 @@ const JsonNode* json_at(const JsonDoc* d, const JsonNode* arr, u32 i);
  * rather than leaving it for whoever reads the value later. */
 i64 json_string(const char* buf, const JsonNode* n, char* out, size_t cap);
 
+/* The same for the KEY of an object member `n` (a child of a JSON_OBJ), so a
+ * caller walking every member can tell which one it is holding. Negative if
+ * `n` is NULL or is not a member; an empty key ("") is a member and gives 0. */
+i64 json_key(const char* buf, const JsonNode* n, char* out, size_t cap);
+
 /* 0 on success. Non-zero if `n` is NULL or is not of that type -- a client
  * sending `"max_tokens": "16"` has a bug, and reading it as 16 puts their bug
  * in our log instead of theirs. */

@@ -65,6 +65,13 @@ with SSE streaming, `stop` strings, and `stream_options.include_usage`. The
 are OpenAI's *additive* penalties, and the one this engine has is llama.cpp's
 *multiplicative* `repeat_penalty`. Quietly substituting it would return a
 distribution nobody asked for, in a way that reads as the model being odd.
+A field the server does not know is a 400 that names it, as it is on OpenAI's
+own API; so are `tools`, `response_format`, `logit_bias`, `logprobs` and the
+other features it lacks, unless they ask for nothing (`"tools": []`,
+`"logprobs": false`, `{"type": "text"}`). Fields that cannot change a token
+(`user`, `store`, `metadata`, `service_tier`) are accepted and unused. With no
+`max_tokens`, a chat runs to the end of the context and a `/v1/completions`
+request stops at 16 tokens: OpenAI's defaults for each.
 
 ### As a CLI
 

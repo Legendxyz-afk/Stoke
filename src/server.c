@@ -73,7 +73,13 @@ _Static_assert(MAX_CONNS + 1 <= NET_WAIT_MAX, "conns + the listener must fit one
  * server off the air permanently -- and costs the client nothing. */
 #define IDLE_TIMEOUT_SECS 60
 
-#define DEFAULT_MAX_TOKENS 128
+/* What max_tokens means when a request leaves it out: OpenAI's two defaults,
+ * one per endpoint (audit 2026-11-12, E-025). A chat runs to the end of the
+ * context -- start_generation works that out per request, from the prompt it
+ * has just measured -- and a legacy completion stops at 16 tokens. One 128 for
+ * both cut every chat answer from a client that omits the field at 128 tokens,
+ * with a finish_reason of "length" that reads like the model's own choice. */
+#define COMPLETIONS_DEFAULT_MAX_TOKENS 16
 
 /* OpenAI accepts up to four stop strings and so does this. A cap is a
  * refusal rather than an assertion: `stop` is client-supplied, and an
@@ -924,6 +930,201 @@ static void refuse_range(Conn* c, const char* key, double v, const char* range) 
     respond_error(c, 400, "invalid_request_error", msg);
 }
 
+/* ---- the members nobody parses ------------------------------------------
+ *
+ * ▶▶ EVERY TOP-LEVEL MEMBER OF A REQUEST IS ONE THIS SERVER KNOWS, OR THE
+ * REQUEST IS REFUSED (audit 2026-11-12, E-025). Until then a member nothing
+ * read was simply never looked at, so `tools` came back as a 200 from a model
+ * that was never offered them, `response_format: json_object` as free text,
+ * `logit_bias` as an unbiased draw -- each a different question answered with
+ * a success code, which is the one thing this server says it does not do.
+ * OpenAI's own API answers an unrecognised argument with a 400, so a client
+ * written against it does not send one by accident; a client written for
+ * another server (llama.cpp's `min_p`, `n_predict`) learns which of its
+ * parameters this one does not have, instead of guessing why an answer is odd.
+ *
+ * Three kinds of known member:
+ *   - READ: parsed by parse_body or by the endpoint, and honoured;
+ *   - INERT: cannot change one generated token (`user`, `store`, ...), so it
+ *     is accepted and unused;
+ *   - NEUTRAL: not implemented, but has a value that asks for nothing (an
+ *     empty `tools`, `logprobs: false`), and is accepted at exactly that.
+ *     A client library that writes every field out at its default is not
+ *     asking for a feature, and refusing it would refuse valid requests. */
+
+enum { EP_CHAT = 1, EP_COMPL = 2, EP_BOTH = 3 };
+
+typedef enum {
+    FK_READ,
+    FK_INERT,
+    FK_NEUTRAL_EMPTY,  /* null, false, 0, "", [] or {}                      */
+    FK_NEUTRAL_NULL,   /* null only: {} still switches web search on        */
+    FK_NEUTRAL_ONE,    /* null or 1                                         */
+    FK_NEUTRAL_CHOICE, /* null, "none" or "auto": with no tools, both mean
+                        * "answer in text"                                  */
+    FK_NEUTRAL_TEXT,   /* null or {"type":"text"}                           */
+    FK_NEUTRAL_MODAL,  /* null or ["text"]                                  */
+} FieldKind;
+
+typedef struct {
+    const char* name;
+    unsigned    endpoints;
+    FieldKind   kind;
+} FieldRule;
+
+static const FieldRule k_fields[] = {
+    /* READ. `max_completion_tokens` is read on both endpoints because
+     * parse_body always has; only chat has it in OpenAI's API. */
+    {"model", EP_BOTH, FK_READ},
+    {"stream", EP_BOTH, FK_READ},
+    {"stream_options", EP_BOTH, FK_READ},
+    {"max_tokens", EP_BOTH, FK_READ},
+    {"max_completion_tokens", EP_BOTH, FK_READ},
+    {"temperature", EP_BOTH, FK_READ},
+    {"top_p", EP_BOTH, FK_READ},
+    {"top_k", EP_BOTH, FK_READ},
+    {"repeat_penalty", EP_BOTH, FK_READ},
+    {"seed", EP_BOTH, FK_READ},
+    {"n", EP_BOTH, FK_READ},
+    {"frequency_penalty", EP_BOTH, FK_READ},
+    {"presence_penalty", EP_BOTH, FK_READ},
+    {"stop", EP_BOTH, FK_READ},
+    {"messages", EP_CHAT, FK_READ},
+    {"prompt", EP_COMPL, FK_READ},
+
+    /* INERT: bookkeeping, routing and caching hints. `parallel_tool_calls`
+     * is here because `tools` can only ever be empty. llama.cpp's
+     * `cache_prompt` is a hint its clients send by habit; reuse of a shared
+     * prefix is automatic here. */
+    {"user", EP_BOTH, FK_INERT},
+    {"store", EP_BOTH, FK_INERT},
+    {"metadata", EP_BOTH, FK_INERT},
+    {"service_tier", EP_BOTH, FK_INERT},
+    {"safety_identifier", EP_BOTH, FK_INERT},
+    {"prompt_cache_key", EP_BOTH, FK_INERT},
+    {"cache_prompt", EP_BOTH, FK_INERT},
+    {"prediction", EP_CHAT, FK_INERT},
+    {"parallel_tool_calls", EP_CHAT, FK_INERT},
+
+    /* NEUTRAL. */
+    {"logit_bias", EP_BOTH, FK_NEUTRAL_EMPTY},
+    {"logprobs", EP_BOTH, FK_NEUTRAL_EMPTY}, /* chat: a bool; legacy: an int */
+    {"top_logprobs", EP_CHAT, FK_NEUTRAL_EMPTY},
+    {"tools", EP_CHAT, FK_NEUTRAL_EMPTY},
+    {"functions", EP_CHAT, FK_NEUTRAL_EMPTY},
+    {"tool_choice", EP_CHAT, FK_NEUTRAL_CHOICE},
+    {"function_call", EP_CHAT, FK_NEUTRAL_CHOICE},
+    {"response_format", EP_CHAT, FK_NEUTRAL_TEXT},
+    {"modalities", EP_CHAT, FK_NEUTRAL_MODAL},
+    {"audio", EP_CHAT, FK_NEUTRAL_NULL},
+    {"web_search_options", EP_CHAT, FK_NEUTRAL_NULL},
+    {"reasoning_effort", EP_CHAT, FK_NEUTRAL_NULL},
+    {"verbosity", EP_CHAT, FK_NEUTRAL_NULL},
+    {"echo", EP_COMPL, FK_NEUTRAL_EMPTY},
+    {"suffix", EP_COMPL, FK_NEUTRAL_EMPTY},
+    {"best_of", EP_COMPL, FK_NEUTRAL_ONE},
+};
+
+/* Whether string node `n` decodes to exactly `want`. */
+static int str_is(const char* body, const JsonNode* n, const char* want) {
+    char   tmp[16];
+    size_t wl = strlen(want);
+    i64    got = json_string(body, n, tmp, sizeof tmp);
+    return got == (i64)wl && wl <= sizeof tmp && memcmp(tmp, want, wl) == 0;
+}
+
+static int is_neutral(const JsonDoc* d, const char* body, const JsonNode* n,
+                      FieldKind kind) {
+    if (n->type == JSON_NULL) return 1;
+    double v;
+    switch (kind) {
+    case FK_NEUTRAL_EMPTY:
+        switch (n->type) {
+        case JSON_BOOL: return body[n->start] == 'f';
+        case JSON_NUM: return json_number(body, n, &v) == 0 && v == 0.0;
+        case JSON_STR: return json_string(body, n, NULL, 0) == 0;
+        case JSON_ARR:
+        case JSON_OBJ: return n->n_children == 0;
+        default: return 0;
+        }
+    case FK_NEUTRAL_ONE:
+        return n->type == JSON_NUM && json_number(body, n, &v) == 0 && v == 1.0;
+    case FK_NEUTRAL_CHOICE:
+        return n->type == JSON_STR &&
+               (str_is(body, n, "none") || str_is(body, n, "auto"));
+    case FK_NEUTRAL_TEXT: {
+        if (n->type != JSON_OBJ || n->n_children != 1) return 0;
+        const JsonNode* t = json_member(d, body, n, "type");
+        return t && t->type == JSON_STR && str_is(body, t, "text");
+    }
+    case FK_NEUTRAL_MODAL: {
+        if (n->type != JSON_ARR || n->n_children != 1) return 0;
+        const JsonNode* t = json_at(d, n, 0);
+        return t && t->type == JSON_STR && str_is(body, t, "text");
+    }
+    default: return 0; /* FK_NEUTRAL_NULL: only the null above */
+    }
+}
+
+static const char* neutral_spelling(FieldKind kind) {
+    switch (kind) {
+    case FK_NEUTRAL_EMPTY: return "null, false, 0 or empty";
+    case FK_NEUTRAL_ONE: return "null or 1";
+    case FK_NEUTRAL_CHOICE: return "null, \"none\" or \"auto\"";
+    case FK_NEUTRAL_TEXT: return "null or {\"type\":\"text\"}";
+    case FK_NEUTRAL_MODAL: return "null or [\"text\"]";
+    default: return "null";
+    }
+}
+
+/* 0 if every member of `root` is known and acceptable on this endpoint; -1
+ * having answered 400 for the first one that is not. */
+static int refuse_unimplemented(Conn* c, const JsonDoc* d, const char* body,
+                                const JsonNode* root) {
+    unsigned ep = c->is_completion ? EP_COMPL : EP_CHAT;
+    for (u32 k = root->first_child; k != JSON_NONE; k = d->nodes[k].next_sibling) {
+        const JsonNode* n = &d->nodes[k];
+        char            key[64];
+        i64             kl = json_key(body, n, key, sizeof key - 1);
+        if (kl < 0) kl = 0;
+        size_t shown = (size_t)kl < sizeof key - 1 ? (size_t)kl : sizeof key - 1;
+        if ((size_t)kl > shown) shown = json_utf8_complete_prefix(key, shown);
+        key[shown] = '\0';
+
+        const FieldRule* rule = NULL;
+        if ((size_t)kl == shown) {
+            for (size_t i = 0; i < sizeof k_fields / sizeof k_fields[0]; i++) {
+                if ((k_fields[i].endpoints & ep) && strcmp(k_fields[i].name, key) == 0) {
+                    rule = &k_fields[i];
+                    break;
+                }
+            }
+        }
+
+        char msg[320];
+        if (!rule) {
+            snprintf(msg, sizeof msg,
+                     "unrecognized request argument '%s%s' on %s: this server "
+                     "refuses what it does not implement rather than answering "
+                     "a different question",
+                     key, (size_t)kl > shown ? "..." : "",
+                     c->is_completion ? "/v1/completions" : "/v1/chat/completions");
+            respond_error(c, 400, "invalid_request_error", msg);
+            return -1;
+        }
+        if (rule->kind == FK_READ || rule->kind == FK_INERT) continue;
+        if (!is_neutral(d, body, n, rule->kind)) {
+            snprintf(msg, sizeof msg,
+                     "'%s' is not implemented by this server, so it is refused "
+                     "rather than ignored; only %s is accepted",
+                     rule->name, neutral_spelling(rule->kind));
+            respond_error(c, 400, "invalid_request_error", msg);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* Parses a request body and the fields BOTH endpoints share. Returns 0 with
  * `*root` set, or -1 having already answered with the right error. */
 static int parse_body(Server* sv, Conn* c, const HttpRequest* r, JsonDoc* d,
@@ -1185,7 +1386,9 @@ static int parse_body(Server* sv, Conn* c, const HttpRequest* r, JsonDoc* d,
         }
     }
 
-    *max_tokens         = DEFAULT_MAX_TOKENS;
+    /* 0 = not given: valid values start at 1, and start_generation resolves
+     * the default once it knows how long the prompt is. */
+    *max_tokens         = 0;
     const JsonNode* mt  = json_member(d, body, root, "max_tokens");
     const char*     mtn = "max_tokens";
     if (!mt || mt->type == JSON_NULL) {
@@ -1208,6 +1411,10 @@ static int parse_body(Server* sv, Conn* c, const HttpRequest* r, JsonDoc* d,
         }
         *max_tokens = (uint32_t)v;
     }
+
+    /* Last, so every request that was already refused for a field above is
+     * refused with the same message as before. */
+    if (refuse_unimplemented(c, d, body, root) != 0) return -1;
 
     *out_body = body;
     *out_root = root;
@@ -1352,13 +1559,42 @@ static void handle_chat(Server* sv, Conn* c, const HttpRequest* r) {
 static void start_generation(Server* sv, Conn* c, uint32_t* ids, int32_t n_prompt,
                              uint32_t max_tokens, int want_stream, int want_usage,
                              const ReqSampling* sp) {
+    /* max_tokens 0 = the request left it out: OpenAI's default for the
+     * endpoint (see COMPLETIONS_DEFAULT_MAX_TOKENS). */
+    int defaulted = max_tokens == 0;
+    if (defaulted) {
+        if (c->is_completion) {
+            max_tokens = COMPLETIONS_DEFAULT_MAX_TOKENS;
+        } else if ((uint32_t)n_prompt < sv->max_ctx) {
+            max_tokens = sv->max_ctx - (uint32_t)n_prompt;
+        } else {
+            free(ids);
+            char msg[192];
+            snprintf(msg, sizeof msg,
+                     "prompt is %d tokens, which fills the context length of "
+                     "%u and leaves no room for an answer",
+                     (int)n_prompt, sv->max_ctx);
+            respond_error(c, 400, "context_length_exceeded", msg);
+            return;
+        }
+    }
+
+    /* ⚠ THE FIRST SENTENCE OF THIS MESSAGE IS PARSED: Lorren's budget.rs reads
+     * the three numbers out of it to re-trim a chat. Add to it at the end. */
     if ((uint32_t)n_prompt + max_tokens > sv->max_ctx) {
         free(ids);
-        char msg[192];
+        char note[96] = "";
+        if (defaulted) { /* only a completion: a defaulted chat always fits */
+            snprintf(note, sizeof note,
+                     " (max_tokens was not given, and %u is the default for "
+                     "/v1/completions)",
+                     (unsigned)COMPLETIONS_DEFAULT_MAX_TOKENS);
+        }
+        char msg[288];
         snprintf(msg, sizeof msg,
                  "prompt is %d tokens and max_tokens is %u, which exceeds the "
-                 "context length of %u",
-                 (int)n_prompt, max_tokens, sv->max_ctx);
+                 "context length of %u%s",
+                 (int)n_prompt, max_tokens, sv->max_ctx, note);
         respond_error(c, 400, "context_length_exceeded", msg);
         return;
     }

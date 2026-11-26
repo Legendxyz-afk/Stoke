@@ -69,7 +69,7 @@ guard=$(golden_lib_guard "$builddir")
 # Counted, not estimated: the server exits after exactly this many, and the
 # count is asserted at the end so a request that never arrived cannot pass.
 # (The abandoned stream in the G-04 case never completes, so it is not one.)
-n_requests=13
+n_requests=23
 
 $guard "$bin" serve "$model" --port "$port" --ctx 1024 --seqs 2 --threads 8 \
     --max-requests "$n_requests" -v > "$srvlog" 2>&1 &
@@ -168,6 +168,65 @@ post /v1/chat/completions '{"messages":[{"role":"user","content":"Say A"}],"max_
 [ "$code" = "200" ] || say_fail "E-025" "'max_tokens': null beside max_completion_tokens must be a 200, got '$code'"
 same "E-025" "max_completion_tokens 1 must bound the answer as max_tokens does" \
     "1" "$(completion_tokens_of)"
+
+# ---- E-025 (rest): a field this server does not implement is REFUSED ---------
+#
+# OpenAI's own API answers an unrecognised argument with a 400, so a client
+# written against it never sends one by accident; this server used to accept
+# and ignore them, which answered a different question with a 200 -- tools
+# that were never offered to the model, a JSON mode that was never enforced.
+# Each refusal must NAME the field, or the client cannot tell which one.
+refused() { # <finding> <path> <field> <body>
+    post "$2" "$4"
+    if [ "$code" != "400" ]; then
+        say_fail "$1" "'$3' must be refused with a 400, got '$code'"
+    elif ! grep -q "'$3'" "$raw"; then
+        say_fail "$1" "the refusal of '$3' must name it: $(cat "$raw")"
+    fi
+}
+say_a='"messages":[{"role":"user","content":"Say A"}],"max_tokens":1'
+refused "E-025" /v1/chat/completions tools \
+    "{$say_a,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]}"
+refused "E-025" /v1/chat/completions response_format \
+    "{$say_a,\"response_format\":{\"type\":\"json_object\"}}"
+refused "E-025" /v1/chat/completions logit_bias "{$say_a,\"logit_bias\":{\"32\":-100}}"
+refused "E-025" /v1/chat/completions logprobs "{$say_a,\"logprobs\":true}"
+refused "E-025" /v1/chat/completions min_p "{$say_a,\"min_p\":0.05}"
+refused "E-025" /v1/completions echo '{"prompt":"Say A","max_tokens":1,"echo":true}'
+refused "E-025" /v1/completions n_predict '{"prompt":"Say A","max_tokens":1,"n_predict":4}'
+
+# ...and the same fields at the value that asks for nothing are accepted, as are
+# the ones that cannot change a single token (user, store, metadata, ...).
+post /v1/chat/completions "{$say_a,\"tools\":[],\"tool_choice\":\"none\",\"response_format\":{\"type\":\"text\"},\"logit_bias\":{},\"logprobs\":false,\"top_logprobs\":0,\"parallel_tool_calls\":true,\"user\":\"audit\",\"store\":false,\"metadata\":{\"k\":\"v\"},\"service_tier\":\"auto\"}"
+[ "$code" = "200" ] || say_fail "E-025" "neutral values of unimplemented fields must be accepted, got '$code': $(cat "$raw")"
+
+finish_reason_of() { sed -n 's/.*"finish_reason":"\([a-z_]*\)".*/\1/p' "$raw" | head -1; }
+
+# The default length. OpenAI's chat default is the rest of the context and its
+# completions default is 16 tokens; this server's was 128 for both, so a client
+# that left max_tokens out got answers cut at 128 on chat, and eight times
+# OpenAI's on completions.
+post /v1/completions '{"prompt":"The capital of France is"}'
+ct=$(completion_tokens_of)
+fr=$(finish_reason_of)
+if [ "$code" != "200" ] || [ -z "$ct" ] || [ "$ct" -gt 16 ] ||
+    { [ "$fr" = "length" ] && [ "$ct" != "16" ]; }; then
+    say_fail "E-025" "a completion with no max_tokens must stop at OpenAI's 16 tokens (code '$code', $ct tokens, finish '$fr')"
+fi
+
+# A chat prompt that leaves fewer than 128 tokens of a 1,024-token context:
+# with a fixed 128 default this was a context_length_exceeded 400 for a
+# request that asked for no particular length at all.
+long_a=$(awk 'BEGIN { s = "a"; for (i = 0; i < 990; i++) s = s " a"; printf "%s", s }')
+post /v1/chat/completions "{\"messages\":[{\"role\":\"user\",\"content\":\"$long_a\"}]}"
+pt=$(prompt_tokens_of)
+ct=$(completion_tokens_of)
+fr=$(finish_reason_of)
+if [ "$code" != "200" ] || [ -z "$pt" ] || [ -z "$ct" ]; then
+    say_fail "E-025" "a chat with no max_tokens must run to the end of the context, not be refused (code '$code': $(head -c 300 "$raw"))"
+elif [ $((pt + ct)) -gt 1024 ] || { [ "$fr" = "length" ] && [ $((pt + ct)) -ne 1024 ]; }; then
+    say_fail "E-025" "a chat with no max_tokens must end exactly at the context's end (prompt $pt + answer $ct, finish '$fr')"
+fi
 
 # ---- E-028.9: HTTP/1.1 needs exactly one Host header (RFC 9112 3.2) -----------
 code=$(curl -sS --http1.1 -o "$raw" -w '%{http_code}' -H 'Host:' "$url/health" \

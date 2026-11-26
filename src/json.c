@@ -491,6 +491,13 @@ i64 json_string(const char* buf, const JsonNode* n, char* out, size_t cap) {
     return decode_range(buf, n->start, n->end, out, cap);
 }
 
+i64 json_key(const char* buf, const JsonNode* n, char* out, size_t cap) {
+    /* A member's key range lies inside its quotes, so it starts at byte 2 at
+     * the earliest (`{"`); 0,0 is what every non-member carries. */
+    if (!n || n->key_start == 0) return -1;
+    return decode_range(buf, n->key_start, n->key_end, out, cap);
+}
+
 int json_number(const char* buf, const JsonNode* n, double* out) {
     if (!n || n->type != JSON_NUM) return -1;
     /* strtod needs a NUL-terminated string; a JSON number may legally be longer

@@ -143,6 +143,39 @@ TEST(a_repeated_key_resolves_to_the_last_one) {
     ASSERT_EQ_I64((i64)num, 2);
 }
 
+/* json_key: what a caller walking EVERY member of an object (the server's
+ * refusal of members it does not implement, audit E-025) is holding. An escaped
+ * key decodes exactly as a value would; an empty key is a member, of length 0;
+ * the root and array elements are not members at all. */
+TEST(json_key_names_each_member_and_nothing_else) {
+    const char* b = "{\"model\":1,\"a\\nb\":[2],\"\":3}";
+    JsonDoc     d;
+    JsonError   e;
+    ASSERT_EQ_I64(parse(b, strlen(b), &d, &e), 0);
+    const JsonNode* root = json_root(&d);
+    ASSERT_TRUE(root != NULL);
+    if (!root) return;
+    ASSERT_EQ_I64(nkids(root), 3);
+
+    char            k[16];
+    const JsonNode* m = &d.nodes[root->first_child];
+    ASSERT_EQ_I64(json_key(b, m, k, sizeof k), 5);
+    ASSERT_TRUE(memcmp(k, "model", 5) == 0);
+
+    m = &d.nodes[m->next_sibling];
+    ASSERT_EQ_I64(json_key(b, m, k, sizeof k), 3);
+    ASSERT_TRUE(k[0] == 'a' && k[1] == '\n' && k[2] == 'b');
+    ASSERT_EQ_I64(json_key(b, json_at(&d, m, 0), k, sizeof k), -1); /* element */
+    ASSERT_EQ_I64(json_key(b, m, NULL, 0), 3); /* sizing, as json_string */
+
+    m = &d.nodes[m->next_sibling];
+    ASSERT_EQ_I64(json_key(b, m, k, sizeof k), 0);
+    ASSERT_TRUE(m->next_sibling == JSON_NONE);
+
+    ASSERT_EQ_I64(json_key(b, root, k, sizeof k), -1);
+    ASSERT_EQ_I64(json_key(b, NULL, k, sizeof k), -1);
+}
+
 /* ===========================================================================
  * Strings. The escape handling is where an ordinary parser becomes a security
  * question: `content` is echoed back to the client and fed to a tokenizer.
