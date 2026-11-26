@@ -136,7 +136,21 @@ bool bp_seq_set_token(BlockPool* bp, BpSeq* seq, u32 pos, u32 token_id);
 /* ---- step fencing (I10) ---------------------------------------------
  * A block freed mid-step must not be reallocated until that step retires,
  * or an in-flight reader sees another sequence's KV. Frees between
- * bp_step_begin and bp_step_retire land on a pending list. */
+ * bp_step_begin and bp_step_retire land on a pending list.
+ *
+ * ⚠ THE SHIPPED SCHEDULER DOES NOT CALL THESE, and I10 holds there for a
+ * different reason (audit 2026-11-12, E-013 item 1). sched.c frees a
+ * preempted victim's blocks while it is still building a step's rows and can
+ * hand them to the very next row -- which is safe because nothing reads KV
+ * until the batch is complete and handed to the host, and because a victim
+ * never has a row in the batch: preempt_for chooses only requests whose rows
+ * have not been built yet (see the note above it). The fence is kept, and
+ * pinned by the op storm in tests/test_blockpool.c, for a host that frees
+ * blocks while a forward pass is running; none in this tree does.
+ *
+ * Likewise unused outside tests/test_blockpool.c: bp_resize, bp_append and
+ * bp_fork above. They are the block-level operations the M4 design note
+ * specifies, built and storm-tested ahead of a caller. */
 void bp_step_begin(BlockPool* bp);
 void bp_step_retire(BlockPool* bp);
 
