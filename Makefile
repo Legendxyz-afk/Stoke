@@ -184,6 +184,7 @@ endif
 	sh tests/abi_checklist.sh
 	sh tests/abi_checklist_mutants.sh
 	sh tests/cli_args.sh $(BUILDDIR) $(EXE)
+	sh tests/info_unsupported.sh $(BUILDDIR) $(EXE)
 ifeq ($(SAN),tsan)
 	@echo "abi_smoke / abi_sample / abi_firsttoken / golden_info / tok_golden / tok_special_golden / unicode_sweep_golden / tok_llama_golden / tok_llama_chat_golden / tok_unsloth_golden / att_simd_twins / llama_gen_golden / run_sampling / serve_golden / serve_raw / serve_bind / serve_openai / serve_audit: SKIP on the TSan leg -- MEASURED, not assumed: abi_smoke peaks at 7,364,440 kB RSS under TSan and this WSL has 7 GB total, so it fits when run alone and is OOM-killed inside make test. Two TSan runs died at exactly this point. TSan's value is the thread pool, and the 17 unit binaries above cover it with zero data races; every gate skipped here RUNS AND PASSES on the ASan leg. Raise WSL memory in .wslconfig to close this gap."
 else

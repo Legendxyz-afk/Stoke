@@ -41,6 +41,15 @@ typedef struct GgufFile GgufFile;   /* opaque; owns the mmap and all parsed
  * *contents*, which are opaque bytes) is sound. Never returns NULL. */
 GgufFile* gguf_open(const char* path);
 
+/* gguf_open for DESCRIBING a file, which `stoke info` does: a tensor of a
+ * ggml type this build does not implement is kept rather than refused -- its
+ * `type` is the file's own number, its `nbytes` 0 and its `data` NULL, and
+ * the range its data would occupy is not checked, since its size is not known
+ * here -- and the mapping is not pinned. Everything else is checked exactly
+ * as gguf_open checks it (audit 2026-11-12, E-038 item 8: `stoke info` could
+ * not describe a file it could not run). NOTHING MAY LOAD A MODEL FROM IT. */
+GgufFile* gguf_open_describe(const char* path);
+
 /* Unmaps the file and frees every allocation owned by `f`. `f` may be NULL
  * (no-op), matching free()'s convention. */
 void gguf_close(GgufFile* f);
@@ -65,6 +74,10 @@ i64 gguf_meta_i64_or(const GgufFile* f, const char* key, i64 dflt);
 
 /* Fatal on any key whose declared type is not FLOAT32 (incl. missing). */
 f32 gguf_meta_f32(const GgufFile* f, const char* key);
+
+/* FLOAT64 only; fatal on any other type or a missing key. No model key this
+ * engine reads is FLOAT64; `stoke info` prints them. */
+f64 gguf_meta_f64(const GgufFile* f, const char* key);
 
 /* Fatal if `key` is absent or not STRING. Returned pointer is a
  * NUL-terminated copy owned by `f`; valid until gguf_close(f). */

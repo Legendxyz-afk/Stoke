@@ -59,18 +59,16 @@ static const char* gguf_type_name(u32 t) {
     return NULL; /* unreachable */
 }
 
+/* NULL for a type this build does not implement: gguf_open_describe keeps
+ * such tensors, and print_tensors names them by number. */
 static const char* ggml_type_name(u32 t) {
     switch (t) {
         case GGUF_GGML_TYPE_F32: return "F32";
         case GGUF_GGML_TYPE_Q8_0: return "Q8_0";
         case GGUF_GGML_TYPE_Q4_K: return "Q4_K";
         case GGUF_GGML_TYPE_Q6_K: return "Q6_K";
-        default:
-            fatal("stoke info: internal -- unknown ggml type %u (gguf_open "
-                  "should already have rejected this)",
-                  t);
+        default: return NULL;
     }
-    return NULL; /* unreachable */
 }
 
 /* ===========================================================================
@@ -159,12 +157,9 @@ static void print_metadata(GgufFile* f) {
         } else if (type == GGUF_TYPE_FLOAT32) {
             printf("%g", (double)gguf_meta_f32(f, key));
         } else if (type == GGUF_TYPE_FLOAT64) {
-            /* No scalar FLOAT64 getter exists (no KV in the target model
-             * is FLOAT64, so none was implemented) -- fatal loudly rather
-             * than mis-printing or silently skipping. */
-            fatal("stoke info: key '%s' is FLOAT64 -- no scalar getter "
-                  "for this type exists yet (see src/gguf.h)",
-                  key);
+            /* %.17g: enough digits to give back the same double. This was a
+             * fatal() halfway through the listing (audit E-038 item 8). */
+            printf("%.17g", gguf_meta_f64(f, key));
         } else {
             /* every remaining GGUF_TYPE_* is an integer or BOOL, which
              * gguf_meta_i64 widens */
@@ -178,20 +173,33 @@ static void print_tensors(GgufFile* f) {
     u64 n = gguf_tensor_count(f);
     printf("== tensors (%llu, file order) ==\n", (unsigned long long)n);
     for (u64 i = 0; i < n; i++) {
-        const GgufTensor* t = gguf_tensor(f, i);
-        printf("[%3llu] %s %s n_dims=%u dims=[", (unsigned long long)i,
-               t->name, ggml_type_name(t->type), t->n_dims);
+        const GgufTensor* t    = gguf_tensor(f, i);
+        const char*       name = ggml_type_name(t->type);
+        if (name) {
+            printf("[%3llu] %s %s n_dims=%u dims=[", (unsigned long long)i,
+                   t->name, name, t->n_dims);
+        } else {
+            printf("[%3llu] %s type %u (not implemented by this build) "
+                   "n_dims=%u dims=[",
+                   (unsigned long long)i, t->name, t->type, t->n_dims);
+        }
         for (u32 d = 0; d < t->n_dims; d++) {
             printf("%llu%s", (unsigned long long)t->dims[d],
                    (d + 1 < t->n_dims) ? "," : "");
         }
-        printf("] offset=%llu nbytes=%llu\n", (unsigned long long)t->offset,
-               (unsigned long long)t->nbytes);
+        if (name) {
+            printf("] offset=%llu nbytes=%llu\n", (unsigned long long)t->offset,
+                   (unsigned long long)t->nbytes);
+        } else {
+            printf("] offset=%llu nbytes=?\n", (unsigned long long)t->offset);
+        }
     }
 }
 
 static void cmd_info(const char* path) {
-    GgufFile* f = gguf_open(path);
+    /* The describing open: a file this build cannot RUN is still one it can
+     * describe, and that is most of what `info` is for (audit E-038 item 8). */
+    GgufFile* f = gguf_open_describe(path);
     print_metadata(f);
     print_tensors(f);
     gguf_close(f);

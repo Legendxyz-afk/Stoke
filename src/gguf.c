@@ -685,8 +685,10 @@ static void parse_kv(const u8* base, u64 size, u64* cur, GgufKv* out) {
  * ===========================================================================
  */
 
+/* `describe`: gguf_open_describe's mode -- see gguf.h. A tensor of a type
+ * this build does not implement is kept, with nbytes 0 and no data. */
 static void parse_tensor_info(const u8* base, u64 size, u64* cur,
-                               GgufTensor* out) {
+                               GgufTensor* out, bool describe) {
     u64 name_len = rd_u64(base, size, *cur);
     *cur += 8;
     require_fits(size, *cur, name_len, "tensor name bytes");
@@ -714,6 +716,12 @@ static void parse_tensor_info(const u8* base, u64 size, u64* cur,
 
     u64 blck_size, type_size;
     if (!ggml_type_info(ggml_type, &blck_size, &type_size)) {
+        if (describe) {
+            out->type   = ggml_type;
+            out->nbytes = 0;
+            out->data   = NULL;
+            return;
+        }
         fatal("gguf: tensor '%s' uses unsupported ggml_type %u (only "
               "F32=0, Q8_0=8, Q4_K=12, Q6_K=14 are implemented; later "
               "milestones add types only once probed against real bytes)",
@@ -743,7 +751,7 @@ static void parse_tensor_info(const u8* base, u64 size, u64* cur,
  */
 
 static GgufFile* __attribute__((noinline))
-gguf_open_impl(const char* path, MappedFile* mf_out,
+gguf_open_impl(const char* path, bool describe, MappedFile* mf_out,
                GgufKv* volatile* kvs_out, volatile u64* kv_cnt_out,
                GgufTensor* volatile* ten_out, volatile u64* ten_cnt_out,
                GgufFile* volatile* f_out) {
@@ -812,7 +820,7 @@ gguf_open_impl(const char* path, MappedFile* mf_out,
             ten_cap      = grown;
             *ten_cnt_out = ten_cap;
         }
-        parse_tensor_info(base, size, &cur, &tensors[i]);
+        parse_tensor_info(base, size, &cur, &tensors[i], describe);
     }
 
     GgufFile* f = (GgufFile*)xcalloc(1, sizeof(GgufFile));
@@ -862,6 +870,10 @@ gguf_open_impl(const char* path, MappedFile* mf_out,
                   (unsigned long long)data_start, (unsigned long long)size);
         }
         u64 abs_off = data_start + rel;
+        u64 blck_unused, size_unused;
+        if (describe && !ggml_type_info(t->type, &blck_unused, &size_unused)) {
+            continue; /* no size to check, and no data anyone may read */
+        }
         char what_buf[300];
         snprintf(what_buf, sizeof what_buf, "tensor '%s' data", t->name);
         require_fits(size, abs_off, t->nbytes, what_buf);
@@ -871,7 +883,7 @@ gguf_open_impl(const char* path, MappedFile* mf_out,
     return f;
 }
 
-GgufFile* gguf_open(const char* path) {
+static GgufFile* gguf_open_any(const char* path, bool describe) {
     MappedFile mf;
     memset(&mf, 0, sizeof mf);
 #ifdef _WIN32
@@ -918,11 +930,13 @@ GgufFile* gguf_open(const char* path) {
     StokeTrap trap;
     stoke_trap_push(&trap);
     if (STOKE_TRAP_ARMED(trap)) {
-        GgufFile* f = gguf_open_impl(path, &mf, &kvs_own, &kv_cnt_own,
+        GgufFile* f = gguf_open_impl(path, describe, &mf, &kvs_own, &kv_cnt_own,
                                      &ten_own, &ten_cnt_own, &f_own);
         stoke_trap_pop(&trap);
         /* Pin/prefetch only AFTER all validation succeeds (audit E-022). */
-        map_pin(&f->mf);
+        /* Not for a description: pinning prefetches every byte of the file,
+         * and a description reads none of the tensor data. */
+        if (!describe) map_pin(&f->mf);
         return f;
     }
 
@@ -953,6 +967,12 @@ GgufFile* gguf_open(const char* path) {
     char msg[STOKE_ERRMSG_CAP];
     snprintf(msg, sizeof msg, "%s", stoke_errmsg);
     fatal("%s", msg);
+}
+
+GgufFile* gguf_open(const char* path) { return gguf_open_any(path, false); }
+
+GgufFile* gguf_open_describe(const char* path) {
+    return gguf_open_any(path, true);
 }
 
 void gguf_close(GgufFile* f) {
@@ -1043,6 +1063,15 @@ f32 gguf_meta_f32(const GgufFile* f, const char* key) {
               key, kv->type);
     }
     return kv->scalar.f32v;
+}
+
+f64 gguf_meta_f64(const GgufFile* f, const char* key) {
+    const GgufKv* kv = find_kv_or_fatal(f, key, "gguf_meta_f64");
+    if (kv->type != GGUF_TYPE_FLOAT64) {
+        fatal("gguf: gguf_meta_f64 -- key '%s' has type %u, not FLOAT64",
+              key, kv->type);
+    }
+    return kv->scalar.f64v;
 }
 
 const char* gguf_meta_str(const GgufFile* f, const char* key) {
