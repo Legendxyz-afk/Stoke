@@ -767,18 +767,51 @@ gguf_open_impl(const char* path, MappedFile* mf_out,
     require_plausible_count(kv_count, size - cur, 13, "metadata_kv_count");
     require_plausible_count(tensor_count, size - cur, 24, "tensor_count");
 
-    GgufKv* kvs = (GgufKv*)xcalloc(kv_count ? kv_count : 1, sizeof(GgufKv));
-    *kvs_out = kvs;
-    *kv_cnt_out = kv_count;
+    /* ▶ BOTH ARRAYS GROW AS THEIR RECORDS ARE READ (audit 2026-11-12, E-028
+     * item 12). They were sized from the header's two counts up front, and
+     * the check above only bounds a count by the smallest record the rest of
+     * the file could hold: an in-memory pair is several times its 13-byte
+     * minimum on disk, so a header claiming the most the file allows had this
+     * ask for about 5.5 times the file's size -- and then fail on the first
+     * record, which was never there. Doubling from 64 keeps a real file at
+     * one allocation per array and makes what is asked for follow what is
+     * actually read.
+     *
+     * The out-pointers always hold the CURRENT array and a count of slots
+     * that are zeroed or parsed, so the trapped-failure teardown in gguf_open
+     * frees exactly what exists, whichever record the failure lands on. */
+    u64     kv_cap = kv_count < 64 ? kv_count : 64;
+    GgufKv* kvs    = (GgufKv*)xcalloc(kv_cap ? kv_cap : 1, sizeof(GgufKv));
+    *kvs_out       = kvs;
+    *kv_cnt_out    = kv_cap;
     for (u64 i = 0; i < kv_count; i++) {
+        if (i == kv_cap) {
+            u64 grown = kv_cap * 2 < kv_count ? kv_cap * 2 : kv_count;
+            kvs       = (GgufKv*)xrealloc(kvs, (size_t)grown * sizeof(GgufKv));
+            memset(kvs + kv_cap, 0, (size_t)(grown - kv_cap) * sizeof(GgufKv));
+            *kvs_out    = kvs;
+            kv_cap      = grown;
+            *kv_cnt_out = kv_cap;
+        }
         parse_kv(base, size, &cur, &kvs[i]);
     }
 
+    u64         ten_cap = tensor_count < 64 ? tensor_count : 64;
     GgufTensor* tensors =
-        (GgufTensor*)xcalloc(tensor_count ? tensor_count : 1, sizeof(GgufTensor));
-    *ten_out = tensors;
-    *ten_cnt_out = tensor_count;
+        (GgufTensor*)xcalloc(ten_cap ? ten_cap : 1, sizeof(GgufTensor));
+    *ten_out     = tensors;
+    *ten_cnt_out = ten_cap;
     for (u64 i = 0; i < tensor_count; i++) {
+        if (i == ten_cap) {
+            u64 grown = ten_cap * 2 < tensor_count ? ten_cap * 2 : tensor_count;
+            tensors   = (GgufTensor*)xrealloc(tensors,
+                                              (size_t)grown * sizeof(GgufTensor));
+            memset(tensors + ten_cap, 0,
+                   (size_t)(grown - ten_cap) * sizeof(GgufTensor));
+            *ten_out     = tensors;
+            ten_cap      = grown;
+            *ten_cnt_out = ten_cap;
+        }
         parse_tensor_info(base, size, &cur, &tensors[i]);
     }
 

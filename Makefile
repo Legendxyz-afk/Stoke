@@ -258,6 +258,10 @@ $(BUILDDIR)/kernels/simd.o: src/kernels/simd.c $(HEADERS) Makefile | $(BUILDDIR)
 $(BUILDDIR)/%$(EXE): tests/%.c $(LIB_OBJ) $(HEADERS) Makefile | $(BUILDDIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJ) $(LIBS)
 
+# tests/test_gguf_alloc.c counts what the library asks the allocator for, so
+# its link wraps the three calls it counts (audit 2026-11-12, E-028 item 12).
+$(BUILDDIR)/test_gguf_alloc$(EXE): LDFLAGS += -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=malloc
+
 # ---- M6 gate item [5]: stoke.h compiles standalone, as C11 AND as C++ ----
 #
 # These two are NOT named tests/test_*.c on purpose, so the TEST_SRC wildcard

@@ -1721,10 +1721,15 @@ static void start_generation(Server* sv, Conn* c, uint32_t* ids, int32_t n_promp
  * shape the M2 parity path uses, so a prompt that reproduced a parity result
  * there reproduces it here.
  *
- * ⚠ NO BOS EITHER. `add_special` is 0 because the chat path does not add one
- * (the template's own <|im_start|> is the boundary), and a completions endpoint
- * that silently prepended one would answer a different question from the CLI
- * given the same bytes.
+ * ⚠ NO BOS EITHER, ON ANY MODEL. `add_special` is 0, so the ids are the
+ * prompt's bytes and nothing else: what `stoke run --raw` and the parity path
+ * feed the model for the same bytes. That is a deliberate divergence from
+ * llama.cpp, whose /v1/completions prepends a BOS on a model that asks for one
+ * (Llama 3 does; Qwen3 does not), and the README says so (audit 2026-11-12,
+ * E-028 item 1). The chat path differs by model for the same reason: the
+ * Llama 3 template opens with <|begin_of_text|> itself, the ChatML one with
+ * <|im_start|>. (Writing the marker into a completion's prompt does not add
+ * it: stoke_tokenize encodes control tokens' text as ordinary text.)
  */
 static void handle_completions(Server* sv, Conn* c, const HttpRequest* r) {
     JsonDoc         d;

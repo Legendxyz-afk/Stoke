@@ -73,7 +73,10 @@ other features it lacks, unless they ask for nothing (`"tools": []`,
 `"logprobs": false`, `{"type": "text"}`). Fields that cannot change a token
 (`user`, `store`, `metadata`, `service_tier`) are accepted and unused. With no
 `max_tokens`, a chat runs to the end of the context and a `/v1/completions`
-request stops at 16 tokens: OpenAI's defaults for each.
+request stops at 16 tokens: OpenAI's defaults for each. `/v1/completions`
+is raw — the prompt's bytes and no BOS, on every model — where llama.cpp adds
+a BOS for a model that asks for one (Llama 3), so the two answer a Llama
+completion from different inputs.
 
 ### As a CLI
 
