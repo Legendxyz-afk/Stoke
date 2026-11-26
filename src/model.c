@@ -638,6 +638,43 @@ static void check_quant_rows(const GgufTensor* t) {
     }
 }
 
+/* ▶ A BLOCK SCALE THAT DECODES TO INF OR NaN IS REFUSED AT OPEN (audit
+ * 2026-11-12, E-031 item 3). Nothing checked them at load, so a damaged file
+ * opened, and then the Q8_0 kernels and the embedding dequantisers refused the
+ * block the first time a step touched it -- from a pool worker, where fatal()
+ * is exit(1) whatever trap the caller holds -- while the K-quant dot kernels,
+ * which do not check, turned the same damage into NaN logits. One answer now,
+ * and the useful one: the open fails, naming the tensor and the block.
+ *
+ * The bits are tested, not the decoded value: an IEEE half is inf or NaN
+ * exactly when its five exponent bits are all set. Reading one or two scales
+ * per block touches every page of the weights once -- the first forward pass
+ * would anyway -- and costs well under a second on a 2.5 GB file. */
+static void check_block_scales(const GgufTensor* t) {
+    u64 blk_bytes, off0, off1;
+    if (t->type == GGUF_GGML_TYPE_Q8_0) {
+        blk_bytes = KERNELS_Q8_0_BLOCK_BYTES; off0 = 0; off1 = 0;
+    } else if (t->type == GGUF_GGML_TYPE_Q4_K) {
+        blk_bytes = KERNELS_Q4_K_BLOCK_BYTES; off0 = 0; off1 = 2; /* d, dmin */
+    } else if (t->type == GGUF_GGML_TYPE_Q6_K) {
+        blk_bytes = KERNELS_Q6_K_BLOCK_BYTES; off0 = 208; off1 = 208;
+    } else {
+        return; /* F32 has no scales */
+    }
+    const u8* p  = (const u8*)t->data;
+    u64       nb = t->nbytes / blk_bytes;
+    for (u64 b = 0; b < nb; b++, p += blk_bytes) {
+        u16 h0 = (u16)(p[off0] | (p[off0 + 1] << 8));
+        u16 h1 = (u16)(p[off1] | (p[off1 + 1] << 8));
+        if ((h0 & 0x7C00u) == 0x7C00u || (h1 & 0x7C00u) == 0x7C00u) {
+            fatal("model: tensor '%s' block %llu has a scale that decodes to "
+                  "inf or NaN -- the file is damaged (download or convert it "
+                  "again)",
+                  t->name, (unsigned long long)b);
+        }
+    }
+}
+
 static void check_weight_tensor(const GgufTensor* t, u64 want0, u64 want1) {
     u64 want[2];
     want[0] = want0;
@@ -652,6 +689,7 @@ static void check_weight_tensor(const GgufTensor* t, u64 want0, u64 want1) {
               (u32)GGUF_GGML_TYPE_Q6_K);
     }
     check_quant_rows(t);
+    check_block_scales(t);
 }
 
 /* ===========================================================================
@@ -901,6 +939,7 @@ model_open_impl(GgufFile* f, const char* path, Model* volatile* m_out) {
         fatal("model: tensor 'token_embd.weight' dims[1] (vocab size) is 0");
     }
     check_quant_rows(tok_embd);
+    check_block_scales(tok_embd);
 
     const GgufTensor* output_norm = gguf_tensor_by_name(f, "output_norm.weight");
     check_norm_tensor(output_norm, n_embd);

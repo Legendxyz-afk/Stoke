@@ -213,9 +213,11 @@ static void add_tensor_f32(Buf* tensors, Buf* data, u64* tensor_count,
 
 /* Appends one Q8_0 tensor: whole 34-byte blocks (an f16 scale of 1.0, then
  * 32 small int8 values) covering the tensor's element count, which the
- * caller keeps a multiple of 32 -- gguf_open refuses anything else. */
+ * caller keeps a multiple of 32 -- gguf_open refuses anything else. Block
+ * `nan_block` (UINT64_MAX: none) gets a NaN scale instead. */
 static void add_tensor_q8_0(Buf* tensors, Buf* data, u64* tensor_count,
-                            const char* name, u32 n_dims, const u64* dims) {
+                            const char* name, u32 n_dims, const u64* dims,
+                            u64 nan_block) {
     pad_to_alignment(data);
     tensor_info(tensors, name, n_dims, dims, GGUF_GGML_TYPE_Q8_0,
                 (u64)data->len);
@@ -225,7 +227,30 @@ static void add_tensor_q8_0(Buf* tensors, Buf* data, u64* tensor_count,
         u8 blk[34];
         blk[0] = 0x00; /* f16 1.0 = 0x3C00, little-endian */
         blk[1] = 0x3C;
+        if (b == nan_block) blk[1] = 0x7E; /* 0x7E00: a quiet NaN */
         for (int j = 0; j < 32; j++) blk[2 + j] = (u8)(int8_t)((j % 7) - 3);
+        buf_bytes(data, blk, sizeof blk);
+    }
+    (*tensor_count)++;
+}
+
+/* Appends one Q4_K tensor: whole 144-byte super-blocks (d = 1.0, dmin = 0,
+ * twelve zero scale bytes, 128 zero nibble bytes) over 256 elements each.
+ * Block `inf_block` (UINT64_MAX: none) gets dmin = +inf: the second of the
+ * two scales the loader must check. */
+static void add_tensor_q4_k(Buf* tensors, Buf* data, u64* tensor_count,
+                            const char* name, u32 n_dims, const u64* dims,
+                            u64 inf_block) {
+    pad_to_alignment(data);
+    tensor_info(tensors, name, n_dims, dims, GGUF_GGML_TYPE_Q4_K,
+                (u64)data->len);
+    u64 nelem = 1;
+    for (u32 i = 0; i < n_dims; i++) nelem *= dims[i];
+    for (u64 b = 0; b < nelem / 256u; b++) {
+        u8 blk[144];
+        memset(blk, 0, sizeof blk);
+        blk[1] = 0x3C;                       /* d    = 1.0  (0x3C00) */
+        if (b == inf_block) blk[3] = 0x7C;   /* dmin = +inf (0x7C00) */
         buf_bytes(data, blk, sizeof blk);
     }
     (*tensor_count)++;
@@ -270,7 +295,19 @@ typedef enum {
      * The kernels refuse that on first use -- inside a step, where fatal() is
      * exit(1) for an embedder (audit E-031 item 4). The loader must refuse
      * it at open, naming the tensor. */
-    MUT_Q8_0_RAGGED_ROW
+    MUT_Q8_0_RAGGED_ROW,
+    /* blk.1.ffn_down.weight as Q8_0 (n_ff 32, whole rows) whose block 3 has
+     * a NaN scale, and -- the K-quant twin -- blk.1.ffn_down.weight as Q4_K
+     * (n_ff 256) whose block 2 has dmin = +inf. A damaged file used to open
+     * and then exit(1) the host when a step first touched the Q8_0 block, or
+     * give NaN logits from the Q4_K one (audit E-031 item 3). Refused at
+     * open, naming tensor and block. */
+    MUT_Q8_0_NAN_SCALE,
+    MUT_Q4_K_INF_DMIN,
+    /* The two above with the damage left out: VALID files, the controls that
+     * show the quantised tensors themselves are well formed. */
+    MUT_Q8_0_CLEAN,
+    MUT_Q4_K_CLEAN
 } Mutation;
 
 /* Writes a tiny, otherwise-self-consistent qwen3-shaped GGUF v3 file to
@@ -323,7 +360,12 @@ static void write_fixture(const char* path, Mutation mut) {
     kv_count++;
     kv_u32(&kvs, AK("embedding_length"), FIX_N_EMBD);
     kv_count++;
-    u32 n_ff = (mut == MUT_Q8_0_RAGGED_ROW) ? 16u : FIX_N_FF;
+    bool q8_ffn = (mut == MUT_Q8_0_NAN_SCALE || mut == MUT_Q8_0_CLEAN);
+    bool q4_ffn = (mut == MUT_Q4_K_INF_DMIN || mut == MUT_Q4_K_CLEAN);
+    u32  n_ff   = (mut == MUT_Q8_0_RAGGED_ROW) ? 16u
+                : q8_ffn                       ? 32u
+                : q4_ffn                       ? 256u
+                                               : FIX_N_FF;
     kv_u32(&kvs, AK("feed_forward_length"), n_ff);
     kv_count++;
     kv_u32(&kvs, AK("attention.head_count"), n_head);
@@ -416,7 +458,14 @@ static void write_fixture(const char* path, Mutation mut) {
         d2[0] = n_ff;
         d2[1] = FIX_N_EMBD;
         if (mut == MUT_Q8_0_RAGGED_ROW && L == 0) {
-            add_tensor_q8_0(&tensors, &data, &tensor_count, name, 2, d2);
+            add_tensor_q8_0(&tensors, &data, &tensor_count, name, 2, d2,
+                            UINT64_MAX);
+        } else if (q8_ffn && L == 1) {
+            add_tensor_q8_0(&tensors, &data, &tensor_count, name, 2, d2,
+                            mut == MUT_Q8_0_NAN_SCALE ? 3u : UINT64_MAX);
+        } else if (q4_ffn && L == 1) {
+            add_tensor_q4_k(&tensors, &data, &tensor_count, name, 2, d2,
+                            mut == MUT_Q4_K_INF_DMIN ? 2u : UINT64_MAX);
         } else {
             add_tensor_f32(&tensors, &data, &tensor_count, &fill_ctr, name, 2,
                            d2);
@@ -509,6 +558,12 @@ static int model_test_child_main(int argc, char** argv) {
         (void)model_open(MODEL_FIXTURE_PATH);
     } else if (strcmp(s, "q8_0_ragged_row") == 0) {
         write_fixture(MODEL_FIXTURE_PATH, MUT_Q8_0_RAGGED_ROW);
+        (void)model_open(MODEL_FIXTURE_PATH);
+    } else if (strcmp(s, "q8_0_nan_scale") == 0) {
+        write_fixture(MODEL_FIXTURE_PATH, MUT_Q8_0_NAN_SCALE);
+        (void)model_open(MODEL_FIXTURE_PATH);
+    } else if (strcmp(s, "q4_k_inf_dmin") == 0) {
+        write_fixture(MODEL_FIXTURE_PATH, MUT_Q4_K_INF_DMIN);
         (void)model_open(MODEL_FIXTURE_PATH);
     } else if (strcmp(s, "bad_attn_q_dims") == 0) {
         write_fixture(MODEL_FIXTURE_PATH, MUT_BAD_ATTN_Q_DIMS);
@@ -765,6 +820,36 @@ TEST(model_open_bad_attn_q_dims_fatals_naming_tensor) {
  * with exit(1). */
 TEST(model_open_q8_0_row_not_a_whole_number_of_blocks_fatals_naming_tensor) {
     assert_scenario_fatals("q8_0_ragged_row", "blk.0.ffn_down.weight");
+    remove(MODEL_FIXTURE_PATH);
+}
+
+/* Audit E-031 item 3: a block scale that decodes to inf or NaN is refused at
+ * open, naming the tensor and the block -- for Q8_0's one scale and for
+ * Q4_K's second (dmin). */
+TEST(model_open_q8_0_nan_block_scale_fatals_naming_tensor_and_block) {
+    assert_scenario_fatals("q8_0_nan_scale", "blk.1.ffn_down.weight");
+    assert_scenario_fatals("q8_0_nan_scale", "block 3");
+    remove(MODEL_FIXTURE_PATH);
+}
+
+TEST(model_open_q4_k_inf_dmin_fatals_naming_tensor_and_block) {
+    assert_scenario_fatals("q4_k_inf_dmin", "blk.1.ffn_down.weight");
+    assert_scenario_fatals("q4_k_inf_dmin", "block 2");
+    remove(MODEL_FIXTURE_PATH);
+}
+
+/* The same two fixtures with the damage left out must OPEN, or the two tests
+ * above pass for a reason unrelated to the scales (a Q4_K helper that writes
+ * a malformed tensor, a shape this loader refuses). */
+TEST(model_open_undamaged_q8_0_and_q4_k_fixtures_open) {
+    write_fixture(MODEL_FIXTURE_PATH, MUT_Q8_0_CLEAN);
+    Model* m = model_open(MODEL_FIXTURE_PATH);
+    ASSERT_TRUE(m != NULL);
+    if (m) model_close(m);
+    write_fixture(MODEL_FIXTURE_PATH, MUT_Q4_K_CLEAN);
+    m = model_open(MODEL_FIXTURE_PATH);
+    ASSERT_TRUE(m != NULL);
+    if (m) model_close(m);
     remove(MODEL_FIXTURE_PATH);
 }
 
