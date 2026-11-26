@@ -89,7 +89,8 @@ stoke bench --serve model.gguf -f a.txt -f b.txt --seqs 8   # concurrent bench
 `stoke run` and the server use the same sampler and the same `(seed, position)`
 keying, so **the CLI reproduces the server's output byte for byte for the same
 prompt, parameters and seed.** That is checked by `tests/run_sampling.sh`, not
-assumed — it was false when first written.
+assumed — it was false when first written. A sampled request *without* a seed
+gets a fresh draw, different on every request and after every restart.
 
 ### As a library
 

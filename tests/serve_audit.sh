@@ -69,7 +69,7 @@ guard=$(golden_lib_guard "$builddir")
 # Counted, not estimated: the server exits after exactly this many, and the
 # count is asserted at the end so a request that never arrived cannot pass.
 # (The abandoned stream in the G-04 case never completes, so it is not one.)
-n_requests=24
+n_requests=25
 
 $guard "$bin" serve "$model" --port "$port" --ctx 1024 --seqs 2 --threads 8 \
     --max-requests "$n_requests" -v > "$srvlog" 2>&1 &
@@ -107,6 +107,19 @@ code=$(curl -sS --retry 400 --retry-delay 1 --retry-connrefused \
 if [ "$code" != "200" ]; then
     say_fail "setup" "GET /health answered '$code', not 200"
 fi
+
+# ---- E-028.3, first half: this server's FIRST generation is a sampled one ----
+#
+# With no seed, a sampled request was seeded with its request id, and ids start
+# at 1 with every server start -- so the first sampled answer to a prompt was
+# the same after every restart: every Lorren launch (it sends no seed) opened
+# with the same reply to the same question. The second half, after this server
+# exits, asks a fresh server the same thing. Twelve tokens of digits at
+# temperature 1.5 make two different seeds agree by chance with a probability
+# far below one in a million.
+sampled_body='{"messages":[{"role":"user","content":"Write twelve random digits."}],"max_tokens":12,"temperature":1.5}'
+post /v1/chat/completions "$sampled_body"
+first_sampled_a=$(content_of)
 
 # ---- E-019: chat content is JSON-DECODED before it is templated -------------
 #
@@ -268,11 +281,35 @@ if [ "$released" != "1" ]; then
     say_fail "G-04" "the abandoned stream must be released exactly once, the log says $released time(s)"
 fi
 
+# ---- E-028.3, second half: a fresh server's first sampled answer differs ------
+#
+# Its own port: rebinding the one just closed can be refused on Windows while
+# the closed connections linger. Two requests, the health wait and the sample.
+srvlog_b="$builddir/serve_audit_b.srv"
+port_b=$(golden_lib_port 18152 "$builddir")
+$guard "$bin" serve "$model" --port "$port_b" --ctx 1024 --seqs 2 --threads 8 \
+    --max-requests 2 > "$srvlog_b" 2>&1 &
+srv_b_pid=$!
+url="http://127.0.0.1:$port_b"
+code=$(curl -sS --retry 400 --retry-delay 1 --retry-connrefused \
+    -o /dev/null -w '%{http_code}' "$url/health" 2> /dev/null)
+[ "$code" = "200" ] || say_fail "setup" "the second server's GET /health answered '$code', not 200"
+post /v1/chat/completions "$sampled_body"
+first_sampled_b=$(content_of)
+wait "$srv_b_pid" || say_fail "setup" "the second server exited $?"
+if [ -z "$first_sampled_a" ] || [ -z "$first_sampled_b" ]; then
+    say_fail "E-028" "a sampled answer is EMPTY (a='$first_sampled_a' b='$first_sampled_b') -- the extractor found nothing"
+elif [ "$first_sampled_a" = "$first_sampled_b" ]; then
+    say_fail "E-028" "two server starts gave the same first unseeded sampled answer, '$first_sampled_a': an unseeded request must not replay across restarts"
+fi
+
 if [ "$fail" -ne 0 ]; then
     echo "serve_audit: server log follows" >&2
     cat "$srvlog" >&2
+    echo "serve_audit: second server's log follows" >&2
+    cat "$srvlog_b" >&2
     exit 1
 fi
-rm -f "$srvlog" "$raw" "$builddir/serve_audit.err"
+rm -f "$srvlog" "$srvlog_b" "$raw" "$builddir/serve_audit.err"
 echo "serve_audit: OK (the 2026-11-12 and 2026-11-25 audits' server findings stay fixed)"
 exit 0

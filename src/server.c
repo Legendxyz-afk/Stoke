@@ -194,6 +194,7 @@ typedef struct {
     stoke_engine* e;
     Conn          conns[MAX_CONNS];
     uint64_t      next_req_id;
+    uint64_t      seed_salt; /* this start's, for unseeded sampling: start_salt */
     int           completed;
     int           verbose;
     uint32_t      max_ctx;
@@ -895,6 +896,29 @@ typedef struct {
 static void start_generation(Server* sv, Conn* c, uint32_t* ids, int32_t n_prompt,
                              uint32_t max_tokens, int want_stream, int want_usage,
                              const ReqSampling* sp);
+
+/* splitmix64's finalizer: every input bit reaches every output bit. */
+static uint64_t mix64(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+/* A number no earlier start of this server had: the monotonic clock, which
+ * never repeats on one machine while it is up, the wall clock for the start
+ * after a reboot, and two addresses that address-space randomization moves.
+ * Not a secret -- an unseeded sample needs to be unpredictable to nobody, only
+ * different -- so no OS random source, and no #ifdef in this file. */
+static uint64_t start_salt(const void* heap_obj) {
+    double   ms = now_ms();
+    uint64_t bits;
+    memcpy(&bits, &ms, sizeof bits);
+    uint64_t z = mix64(bits);
+    z          = mix64(z ^ (uint64_t)time(NULL));
+    z          = mix64(z ^ (uint64_t)(uintptr_t)heap_obj);
+    return mix64(z ^ (uint64_t)(uintptr_t)&ms);
+}
 
 /* Reads one numeric member. 1 = present, with *out set; 0 = absent or null;
  * -1 = present but not a number, having already answered 400.
@@ -1633,16 +1657,17 @@ static void start_generation(Server* sv, Conn* c, uint32_t* ids, int32_t n_promp
     req.top_k          = sp->top_k;
     req.top_p          = sp->top_p;
     req.repeat_penalty = sp->repeat_penalty;
-    /* ▶ AN UNSEEDED SAMPLED REQUEST SEEDS FROM ITS OWN REQUEST ID, and the two
-     * alternatives are both worse. A fixed default (the engine's own, 0) would
-     * make two identical requests return identical text forever, so a client
-     * asking twice for a sample would get one sample twice -- temperature would
-     * look broken. A clock would make the answer irreproducible, which is the
-     * one thing a seeded sampler exists to avoid. The request id varies within
-     * a session and repeats across a fresh one, so sampling varies for a client
-     * that asks twice and a whole session still replays -- and the client
-     * already HOLDS the number: it is the N in `chatcmpl-N`. */
-    req.seed = sp->have_seed ? sp->seed : c->req_id;
+    /* ▶ AN UNSEEDED SAMPLED REQUEST SEEDS FROM ITS REQUEST ID MIXED WITH THIS
+     * START'S SALT (audit 2026-11-12, E-028 item 3). The id alone was the
+     * choice until then, so that a whole session would replay -- but ids start
+     * at 1 with every start, so the FIRST sampled answer to a prompt was the
+     * same after every restart, and Lorren, which sends no seed, opened every
+     * launch with the same reply to the same question. A fixed seed would be
+     * worse still (one sample, forever). An unseeded request now gets what
+     * OpenAI and llama.cpp give it: a draw nobody can predict. A client that
+     * wants an answer it can reproduce sends `seed`, and gets exactly that
+     * stream back -- from this server, a restarted one, or `stoke run`. */
+    req.seed = sp->have_seed ? sp->seed : mix64(sv->seed_salt ^ c->req_id);
 
     /* The mutation leg's hooks. Each one leaves the parse, the validation and
      * the 200 exactly as they are and delivers a greedy default instead --
@@ -2284,8 +2309,9 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
         fprintf(stderr, "stoke serve: %s\n", stoke_last_error());
         return 1;
     }
-    sv.max_ctx = stoke_max_ctx(sv.e);
-    sv.eos_id  = stoke_eos_id(sv.e);
+    sv.max_ctx   = stoke_max_ctx(sv.e);
+    sv.eos_id    = stoke_eos_id(sv.e);
+    sv.seed_salt = start_salt(sv.e);
 
     /* The model id /v1/models reports: the GGUF's basename with its extension
      * removed. Both separators are checked because a Windows path may carry

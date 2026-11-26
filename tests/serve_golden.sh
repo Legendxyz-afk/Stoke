@@ -458,8 +458,8 @@ sse_refute "$raw" "the stop string itself must not be emitted" '"an I"'
 #     penalty above one -- so this pins the server and the engine agreeing.
 #
 #     `seed` is accepted here as it always was, and now does something: without
-#     one, a sampled request seeds from its own request id, which the client
-#     already holds as the N in `chatcmpl-N`.
+#     one, a sampled request gets a draw of its own (its request id mixed with
+#     a salt drawn at each server start; serve_audit.sh, E-028 item 3).
 run_case "POST /v1/chat/completions (top_p 1 + seed -> 200)" \
     -X POST "$url/v1/chat/completions" -H 'Content-Type: application/json' \
     -d '{"model":"stoke","messages":[{"role":"user","content":"Name one color."}],"max_tokens":8,"top_p":1,"seed":42,"n":1}'
