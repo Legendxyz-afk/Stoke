@@ -618,6 +618,26 @@ static void check_norm_tensor(const GgufTensor* t, u64 want_len) {
     }
 }
 
+/* ▶ A QUANTISED ROW MUST BE A WHOLE NUMBER OF BLOCKS (audit 2026-11-12, E-031
+ * item 4). gguf_open checks only that a tensor's ELEMENT COUNT is, so a
+ * [16, 6] Q8_0 matrix -- three whole 32-element blocks -- opened, and every
+ * kernel that reads it row by row (the matvecs, embed_row's row_bytes) then
+ * refused it on first use: inside a step, where fatal() is exit(1) for the
+ * host. Refused here instead, at open, where it is a trapped error naming the
+ * tensor. F32 has no blocks. */
+static void check_quant_rows(const GgufTensor* t) {
+    u64 blk = 1;
+    if (t->type == GGUF_GGML_TYPE_Q8_0) blk = KERNELS_Q8_0_BLOCK_ELEMS;
+    if (t->type == GGUF_GGML_TYPE_Q4_K) blk = KERNELS_Q4_K_BLOCK_ELEMS;
+    if (t->type == GGUF_GGML_TYPE_Q6_K) blk = KERNELS_Q6_K_BLOCK_ELEMS;
+    if (t->dims[0] % blk != 0) {
+        fatal("model: tensor '%s' has rows of %llu elements, which is not a "
+              "whole number of its type's %llu-element blocks -- a quantised "
+              "row must be (corrupt or mis-converted file)",
+              t->name, (unsigned long long)t->dims[0], (unsigned long long)blk);
+    }
+}
+
 static void check_weight_tensor(const GgufTensor* t, u64 want0, u64 want1) {
     u64 want[2];
     want[0] = want0;
@@ -631,6 +651,7 @@ static void check_weight_tensor(const GgufTensor* t, u64 want0, u64 want1) {
               (u32)GGUF_GGML_TYPE_Q8_0, (u32)GGUF_GGML_TYPE_Q4_K,
               (u32)GGUF_GGML_TYPE_Q6_K);
     }
+    check_quant_rows(t);
 }
 
 /* ===========================================================================
@@ -879,6 +900,7 @@ model_open_impl(GgufFile* f, const char* path, Model* volatile* m_out) {
     if (n_vocab == 0) {
         fatal("model: tensor 'token_embd.weight' dims[1] (vocab size) is 0");
     }
+    check_quant_rows(tok_embd);
 
     const GgufTensor* output_norm = gguf_tensor_by_name(f, "output_norm.weight");
     check_norm_tensor(output_norm, n_embd);

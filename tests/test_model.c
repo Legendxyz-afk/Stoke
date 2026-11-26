@@ -211,6 +211,26 @@ static void add_tensor_f32(Buf* tensors, Buf* data, u64* tensor_count,
     (*tensor_count)++;
 }
 
+/* Appends one Q8_0 tensor: whole 34-byte blocks (an f16 scale of 1.0, then
+ * 32 small int8 values) covering the tensor's element count, which the
+ * caller keeps a multiple of 32 -- gguf_open refuses anything else. */
+static void add_tensor_q8_0(Buf* tensors, Buf* data, u64* tensor_count,
+                            const char* name, u32 n_dims, const u64* dims) {
+    pad_to_alignment(data);
+    tensor_info(tensors, name, n_dims, dims, GGUF_GGML_TYPE_Q8_0,
+                (u64)data->len);
+    u64 nelem = 1;
+    for (u32 i = 0; i < n_dims; i++) nelem *= dims[i];
+    for (u64 b = 0; b < nelem / 32u; b++) {
+        u8 blk[34];
+        blk[0] = 0x00; /* f16 1.0 = 0x3C00, little-endian */
+        blk[1] = 0x3C;
+        for (int j = 0; j < 32; j++) blk[2 + j] = (u8)(int8_t)((j % 7) - 3);
+        buf_bytes(data, blk, sizeof blk);
+    }
+    (*tensor_count)++;
+}
+
 typedef enum {
     MUT_NONE = 0,
     MUT_MISSING_ARCH,
@@ -243,7 +263,14 @@ typedef enum {
      * kernel indexes it by pair with no bound of its own, so the loader is
      * the only thing standing between a short vector and a read past the
      * tensor. Must fatal. */
-    MUT_ROPE_FREQS_BAD_LEN
+    MUT_ROPE_FREQS_BAD_LEN,
+    /* blk.0.ffn_down.weight as Q8_0 with 16-element rows (n_ff 16): 96
+     * elements are three whole 32-element blocks, so gguf_open's
+     * element-count check passes, but no ROW is a whole number of blocks.
+     * The kernels refuse that on first use -- inside a step, where fatal() is
+     * exit(1) for an embedder (audit E-031 item 4). The loader must refuse
+     * it at open, naming the tensor. */
+    MUT_Q8_0_RAGGED_ROW
 } Mutation;
 
 /* Writes a tiny, otherwise-self-consistent qwen3-shaped GGUF v3 file to
@@ -296,7 +323,8 @@ static void write_fixture(const char* path, Mutation mut) {
     kv_count++;
     kv_u32(&kvs, AK("embedding_length"), FIX_N_EMBD);
     kv_count++;
-    kv_u32(&kvs, AK("feed_forward_length"), FIX_N_FF);
+    u32 n_ff = (mut == MUT_Q8_0_RAGGED_ROW) ? 16u : FIX_N_FF;
+    kv_u32(&kvs, AK("feed_forward_length"), n_ff);
     kv_count++;
     kv_u32(&kvs, AK("attention.head_count"), n_head);
     kv_count++;
@@ -376,18 +404,23 @@ static void write_fixture(const char* path, Mutation mut) {
 
         snprintf(name, sizeof name, "blk.%u.ffn_gate.weight", L);
         d2[0] = FIX_N_EMBD;
-        d2[1] = FIX_N_FF;
+        d2[1] = n_ff;
         add_tensor_f32(&tensors, &data, &tensor_count, &fill_ctr, name, 2, d2);
 
         snprintf(name, sizeof name, "blk.%u.ffn_up.weight", L);
         d2[0] = FIX_N_EMBD;
-        d2[1] = FIX_N_FF;
+        d2[1] = n_ff;
         add_tensor_f32(&tensors, &data, &tensor_count, &fill_ctr, name, 2, d2);
 
         snprintf(name, sizeof name, "blk.%u.ffn_down.weight", L);
-        d2[0] = FIX_N_FF;
+        d2[0] = n_ff;
         d2[1] = FIX_N_EMBD;
-        add_tensor_f32(&tensors, &data, &tensor_count, &fill_ctr, name, 2, d2);
+        if (mut == MUT_Q8_0_RAGGED_ROW && L == 0) {
+            add_tensor_q8_0(&tensors, &data, &tensor_count, name, 2, d2);
+        } else {
+            add_tensor_f32(&tensors, &data, &tensor_count, &fill_ctr, name, 2,
+                           d2);
+        }
     }
 
     d2[0] = FIX_N_EMBD;
@@ -473,6 +506,9 @@ static int model_test_child_main(int argc, char** argv) {
         (void)model_open(MODEL_FIXTURE_PATH);
     } else if (strcmp(s, "odd_head_dim") == 0) {
         write_fixture(MODEL_FIXTURE_PATH, MUT_ODD_HEAD_DIM);
+        (void)model_open(MODEL_FIXTURE_PATH);
+    } else if (strcmp(s, "q8_0_ragged_row") == 0) {
+        write_fixture(MODEL_FIXTURE_PATH, MUT_Q8_0_RAGGED_ROW);
         (void)model_open(MODEL_FIXTURE_PATH);
     } else if (strcmp(s, "bad_attn_q_dims") == 0) {
         write_fixture(MODEL_FIXTURE_PATH, MUT_BAD_ATTN_Q_DIMS);
@@ -721,6 +757,14 @@ TEST(model_open_odd_head_dim_fatals) {
 }
 TEST(model_open_bad_attn_q_dims_fatals_naming_tensor) {
     assert_scenario_fatals("bad_attn_q_dims", "blk.0.attn_q.weight");
+    remove(MODEL_FIXTURE_PATH);
+}
+
+/* Audit E-031 item 4: a quantised row that is not a whole number of blocks is
+ * refused by the LOADER, before any step can reach the kernel that refuses it
+ * with exit(1). */
+TEST(model_open_q8_0_row_not_a_whole_number_of_blocks_fatals_naming_tensor) {
+    assert_scenario_fatals("q8_0_ragged_row", "blk.0.ffn_down.weight");
     remove(MODEL_FIXTURE_PATH);
 }
 
