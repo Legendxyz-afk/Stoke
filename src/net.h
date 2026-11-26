@@ -44,7 +44,9 @@ typedef intptr_t NetSock;
  * learn about a broken network stack at startup than at first connection. */
 int net_startup(void);
 
-/* Binds and listens. `bind_addr` NULL means 127.0.0.1.
+/* Binds and listens. `bind_addr` NULL means 127.0.0.1; an IPv6 address
+ * ("::1") makes an IPv6-only listener. One socket, one address: a server that
+ * wants both loopbacks opens two (server.c does, when no --host is given).
  *
  * ⚠ LOOPBACK IS THE DEFAULT ON PURPOSE. This process holds a language model
  * and answers whoever asks; binding 0.0.0.0 by default would put it on every
@@ -54,6 +56,11 @@ int net_startup(void);
  * `port` 0 asks the OS for an ephemeral one -- use net_port_of() to learn
  * which. Returns NET_INVALID_SOCK on failure. */
 NetSock net_listen(const char* bind_addr, u16 port, int backlog);
+
+/* 1 if the last failure on this thread was "address already in use": the one
+ * a caller binding a second address must tell apart from "there is no such
+ * address here" (a machine with IPv6 switched off has no ::1). */
+int net_error_in_use(void);
 
 /* Blocks until a client arrives. NET_INVALID_SOCK on failure. */
 NetSock net_accept(NetSock listener);

@@ -554,9 +554,12 @@ srv_rc=$?
 # the token counts and the finish reason, which no response body states, and
 # the completed-request count -- the one line that distinguishes "eight
 # requests answered" from "five answered and three lost".
+# The [::1] listener's line is left out: whether a box HAS an IPv6 loopback is a
+# fact about the box, not about the session, and serve_audit.sh tests it.
 {
     printf '### server log\n'
-    sed "s/:$port /:<PORT> /" "$srvlog"
+    sed -e "s/:$port /:<PORT> /" -e '/^stoke serve: also listening on /d' \
+        -e '/no IPv6 loopback here/d' "$srvlog"
     printf '[server exit %d]\n' "$srv_rc"
 } >> "$out"
 

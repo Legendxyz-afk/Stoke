@@ -69,7 +69,7 @@ guard=$(golden_lib_guard "$builddir")
 # Counted, not estimated: the server exits after exactly this many, and the
 # count is asserted at the end so a request that never arrived cannot pass.
 # (The abandoned stream in the G-04 case never completes, so it is not one.)
-n_requests=23
+n_requests=24
 
 $guard "$bin" serve "$model" --port "$port" --ctx 1024 --seqs 2 --threads 8 \
     --max-requests "$n_requests" -v > "$srvlog" 2>&1 &
@@ -232,6 +232,26 @@ fi
 code=$(curl -sS --http1.1 -o "$raw" -w '%{http_code}' -H 'Host:' "$url/health" \
     2> "$builddir/serve_audit.err")
 [ "$code" = "400" ] || say_fail "E-028" "an HTTP/1.1 request with no Host header must be a 400, got '$code'"
+
+# ---- E-028.6: the default loopback answers on IPv6 too -----------------------
+#
+# The server listened on 127.0.0.1 alone, so a client that resolves localhost
+# to ::1 first was refused there -- and on Windows a refused connection costs a
+# client that does fall back about two seconds of retries first -- while the
+# Host check accepted [::1], an address nothing listened on. A box with no
+# IPv6 loopback is told so at startup and SKIPS this case. Either way the
+# request count is kept: one that never arrived is replaced over IPv4, or the
+# server would wait for it and this script for the server.
+code=$(curl -sS -g --http1.1 -o "$raw" -w '%{http_code}' "http://[::1]:$port/health" \
+    2> "$builddir/serve_audit.err")
+if [ "$code" != "200" ]; then
+    if grep -q "no IPv6 loopback here" "$srvlog"; then
+        echo "serve_audit: SKIP [E-028] -- this box has no IPv6 loopback" >&2
+    else
+        say_fail "E-028" "GET /health on [::1] must be a 200 when no --host is given, got '$code' ($(cat "$builddir/serve_audit.err"))"
+    fi
+    curl -sS --http1.1 -o /dev/null "$url/health" 2> /dev/null
+fi
 
 # ---- the end of the session ---------------------------------------------------
 

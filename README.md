@@ -58,7 +58,9 @@ stoke serve model.gguf --port 8080 --ctx 4096 --seqs 8 --threads 8
 
 Speaks `/health`, `/v1/models`, `/v1/completions` and `/v1/chat/completions`,
 with SSE streaming, `stop` strings, and `stream_options.include_usage`. The
-`openai` Python client works against it unmodified.
+`openai` Python client works against it unmodified. With no `--host` it
+listens on the loopback only, `127.0.0.1` and `[::1]` on the same port, so a
+client that resolves `localhost` to either reaches it.
 
 ⚠ **It refuses what it does not implement rather than answering it wrongly.**
 `n != 1` is a 400, and so are `frequency_penalty` / `presence_penalty` — those

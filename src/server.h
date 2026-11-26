@@ -16,7 +16,7 @@
 #include "stoke.h"
 
 typedef struct {
-    const char* bind_addr;   /* NULL = 127.0.0.1 -- see net.h on the default */
+    const char* bind_addr;   /* NULL = 127.0.0.1 AND [::1]: server.c, open_listeners */
     uint16_t    port;        /* 0 = an ephemeral port, reported on startup    */
     int         verbose;     /* log one line per request                     */
 

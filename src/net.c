@@ -44,20 +44,31 @@
  * failing on two threads must not overwrite each other's diagnosis. */
 static _Thread_local char g_err[256];
 
+/* Whether the failure g_err describes was "that address and port are already
+ * taken", the one failure a caller binding several addresses must tell apart
+ * from "this machine has no such address" (net_error_in_use in net.h). */
+static _Thread_local int g_err_in_use;
+
 static void set_err(const char* what) {
 #ifdef _WIN32
-    snprintf(g_err, sizeof g_err, "%s: winsock error %d", what,
-             WSAGetLastError());
+    int e        = WSAGetLastError();
+    g_err_in_use = e == WSAEADDRINUSE;
+    snprintf(g_err, sizeof g_err, "%s: winsock error %d", what, e);
 #else
-    snprintf(g_err, sizeof g_err, "%s: %s", what, strerror(errno));
+    int e        = errno;
+    g_err_in_use = e == EADDRINUSE;
+    snprintf(g_err, sizeof g_err, "%s: %s", what, strerror(e));
 #endif
 }
 
 static void set_err_str(const char* what, const char* why) {
+    g_err_in_use = 0;
     snprintf(g_err, sizeof g_err, "%s: %s", what, why);
 }
 
 const char* net_error(void) { return g_err; }
+
+int net_error_in_use(void) { return g_err_in_use; }
 
 /* ---- startup ------------------------------------------------------------ */
 
@@ -135,7 +146,34 @@ NetSock net_connect_recvbuf(const char* host, u16 port, int recvbuf) {
 NetSock net_listen(const char* bind_addr, u16 port, int backlog) {
     if (net_startup() != 0) return NET_INVALID_SOCK;
 
-    NetSock s = (NetSock)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    /* The family follows the address: a dotted quad is IPv4, anything
+     * inet_pton reads as IPv6 ("::1", "::") is IPv6. Parsed BEFORE the socket
+     * exists, so a typo costs no descriptor. */
+    const char*             addr = bind_addr ? bind_addr : "127.0.0.1";
+    struct sockaddr_storage ss;
+    socklen_t               sl;
+    int                     fam;
+    memset(&ss, 0, sizeof ss);
+    struct sockaddr_in*  a4 = (struct sockaddr_in*)&ss;
+    struct sockaddr_in6* a6 = (struct sockaddr_in6*)&ss;
+    if (inet_pton(AF_INET, addr, &a4->sin_addr) == 1) {
+        fam            = AF_INET;
+        a4->sin_family = AF_INET;
+        a4->sin_port   = htons(port);
+        sl             = (socklen_t)sizeof *a4;
+    } else if (inet_pton(AF_INET6, addr, &a6->sin6_addr) == 1) {
+        fam             = AF_INET6;
+        a6->sin6_family = AF_INET6;
+        a6->sin6_port   = htons(port);
+        sl              = (socklen_t)sizeof *a6;
+    } else {
+        set_err_str("net_listen",
+                    "bind address is neither an IPv4 dotted quad nor an IPv6 "
+                    "address");
+        return NET_INVALID_SOCK;
+    }
+
+    NetSock s = (NetSock)socket(fam, SOCK_STREAM, IPPROTO_TCP);
     if (s == NET_INVALID_SOCK) {
         set_err("socket");
         return NET_INVALID_SOCK;
@@ -157,19 +195,20 @@ NetSock net_listen(const char* bind_addr, u16 port, int backlog) {
                (const char*)&excl, sizeof excl);
 #endif
 
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port   = htons(port);
-
-    const char* addr = bind_addr ? bind_addr : "127.0.0.1";
-    if (inet_pton(AF_INET, addr, &a.sin_addr) != 1) {
-        set_err_str("net_listen", "bind address is not a dotted-quad IPv4");
-        net_close(s);
-        return NET_INVALID_SOCK;
+    /* An IPv6 listener takes IPv6 only. Linux would otherwise accept IPv4
+     * on a "::" socket as well (bindv6only=0), and the address a caller typed
+     * would quietly mean two. */
+    if (fam == AF_INET6) {
+#ifdef _WIN32
+        DWORD only = 1;
+#else
+        int only = 1;
+#endif
+        setsockopt(SOCKH(s), IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&only,
+                   sizeof only);
     }
 
-    if (bind(SOCKH(s), (struct sockaddr*)&a, sizeof a) != 0) {
+    if (bind(SOCKH(s), (struct sockaddr*)&ss, sl) != 0) {
         set_err("bind");
         net_close(s);
         return NET_INVALID_SOCK;
@@ -189,14 +228,17 @@ NetSock net_accept(NetSock listener) {
 }
 
 u16 net_port_of(NetSock s) {
-    struct sockaddr_in a;
-    socklen_t          n = sizeof a;
+    struct sockaddr_storage a;
+    socklen_t               n = sizeof a;
     memset(&a, 0, sizeof a);
     if (getsockname(SOCKH(s), (struct sockaddr*)&a, &n) != 0) {
         set_err("getsockname");
         return 0;
     }
-    return ntohs(a.sin_port);
+    if (a.ss_family == AF_INET6) {
+        return ntohs(((struct sockaddr_in6*)&a)->sin6_port);
+    }
+    return ntohs(((struct sockaddr_in*)&a)->sin_port);
 }
 
 /* ---- transfer ----------------------------------------------------------- */

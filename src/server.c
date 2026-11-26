@@ -58,7 +58,10 @@
  * would have measured a 24-wide server plus an eight-deep accept queue. 48
  * covers that width with room, and the ceiling is now asserted, not quoted. */
 #define MAX_CONNS 48
-_Static_assert(MAX_CONNS + 1 <= NET_WAIT_MAX, "conns + the listener must fit one net_wait");
+/* Two listeners at most: 127.0.0.1 and [::1] (open_listeners). */
+#define MAX_LISTENERS 2
+_Static_assert(MAX_CONNS + MAX_LISTENERS <= NET_WAIT_MAX,
+               "conns + the listeners must fit one net_wait");
 
 /* Requests the server stopped watching before the engine reported their
  * finish. Cancelled ones finish at the next step, so the table stays short;
@@ -2205,6 +2208,54 @@ static void reap_idle(Server* sv) {
     }
 }
 
+/* ▶▶ WITH NO --host THE SERVER LISTENS ON BOTH LOOPBACKS, 127.0.0.1 AND [::1],
+ * ON ONE PORT (audit 2026-11-12, E-028 item 6). It used to listen on 127.0.0.1
+ * alone, so a client that resolves `localhost` to ::1 first was refused there
+ * -- Node before 20 never falls back, and on Windows one that does pays about
+ * two seconds of connect retries first -- while the Host check accepted
+ * [::1], an address nothing listened on. Holding [::1] ourselves also means
+ * no other program can take that port there and answer our clients.
+ *
+ * A --host someone typed is that one address and nothing more. A machine with
+ * no IPv6 loopback serves 127.0.0.1 and says so; [::1] taken by another
+ * program on the port asked for is a failure, exactly as a taken 127.0.0.1
+ * is, and with port 0 it just means drawing another ephemeral port.
+ *
+ * Returns how many listeners are in `lis` (1 or 2), or 0 having printed why. */
+static int open_listeners(const ServerOpts* so, NetSock lis[MAX_LISTENERS]) {
+    for (int attempt = 0; attempt < 16; attempt++) {
+        lis[0] = net_listen(so->bind_addr, so->port, MAX_CONNS);
+        if (lis[0] == NET_INVALID_SOCK) {
+            fprintf(stderr, "stoke serve: %s\n", net_error());
+            return 0;
+        }
+        if (so->bind_addr) return 1;
+
+        u16 port = net_port_of(lis[0]);
+        lis[1]   = net_listen("::1", port, MAX_CONNS);
+        if (lis[1] != NET_INVALID_SOCK) return 2;
+        if (!net_error_in_use()) {
+            fprintf(stderr,
+                    "stoke serve: note -- no IPv6 loopback here (%s); "
+                    "listening on 127.0.0.1 only\n",
+                    net_error());
+            return 1;
+        }
+        net_close(lis[0]);
+        if (so->port != 0) {
+            fprintf(stderr,
+                    "stoke serve: port %u is taken on [::1] by another "
+                    "program, which would answer every client that resolves "
+                    "localhost to ::1 (%s)\n",
+                    (unsigned)port, net_error());
+            return 0;
+        }
+    }
+    fprintf(stderr, "stoke serve: no ephemeral port was free on both "
+                    "127.0.0.1 and [::1] in 16 tries\n");
+    return 0;
+}
+
 int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
                const ServerOpts* srv_opts) {
     ServerOpts so;
@@ -2221,10 +2272,11 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
     sv.send_buffer = so.sse_send_buffer;
     sv.idle_secs   = so.idle_timeout_secs > 0 ? so.idle_timeout_secs
                                              : IDLE_TIMEOUT_SECS;
-    /* NULL is 127.0.0.1 (net.h). Any other --host, even another spelling of
-     * the same address, is typed out by someone choosing what to serve, and
-     * turns the Host check off. */
-    sv.loopback_only = !so.bind_addr || strcmp(so.bind_addr, "127.0.0.1") == 0;
+    /* NULL is both loopbacks (open_listeners). Any other --host, even another
+     * spelling of the same address, is typed out by someone choosing what to
+     * serve, and turns the Host check off. */
+    sv.loopback_only = !so.bind_addr || strcmp(so.bind_addr, "127.0.0.1") == 0 ||
+                       strcmp(so.bind_addr, "::1") == 0;
     for (int i = 0; i < MAX_CONNS; i++) sv.conns[i].s = NET_INVALID_SOCK;
 
     sv.e = stoke_open(gguf_path, engine_opts);
@@ -2267,17 +2319,19 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
      * full backlog with a reset, which the client sees as "actively refused"
      * and no retry. MAX_CONNS deep, every connection the table could hold
      * can wait its turn. */
-    NetSock lis = net_listen(so.bind_addr, so.port, MAX_CONNS);
-    if (lis == NET_INVALID_SOCK) {
-        fprintf(stderr, "stoke serve: %s\n", net_error());
+    NetSock lis[MAX_LISTENERS];
+    int     n_lis = open_listeners(&so, lis);
+    if (n_lis == 0) {
         stoke_close(sv.e);
         return 1;
     }
-    if (net_set_nonblocking(lis) != 0) {
-        fprintf(stderr, "stoke serve: %s\n", net_error());
-        net_close(lis);
-        stoke_close(sv.e);
-        return 1;
+    for (int li = 0; li < n_lis; li++) {
+        if (net_set_nonblocking(lis[li]) != 0) {
+            fprintf(stderr, "stoke serve: %s\n", net_error());
+            for (int k = 0; k < n_lis; k++) net_close(lis[k]);
+            stoke_close(sv.e);
+            return 1;
+        }
     }
 
 #ifdef STOKE_MUT_REAP_WRITE
@@ -2325,7 +2379,13 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
      * with port 0 it is the only way to learn where the server actually is. */
     printf("stoke serve: listening on %s:%u  ctx=%u\n",
            so.bind_addr ? so.bind_addr : "127.0.0.1",
-           (unsigned)net_port_of(lis), sv.max_ctx);
+           (unsigned)net_port_of(lis[0]), sv.max_ctx);
+    /* A line of its own, AFTER the one scripts and Lorren read the port from,
+     * so neither has to learn a new format. */
+    if (n_lis == 2) {
+        printf("stoke serve: also listening on [::1]:%u\n",
+               (unsigned)net_port_of(lis[1]));
+    }
     fflush(stdout);
 
     /* ▶ A DEADLINE, NOT A KILL. See ServerOpts.max_seconds: the sanitizer soak
@@ -2337,7 +2397,7 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
 
     while ((so.max_requests == 0 || sv.completed < so.max_requests) &&
            (stop_at_ms == 0.0 || now_ms() < stop_at_ms)) {
-        NetWait w[MAX_CONNS + 1];
+        NetWait w[MAX_CONNS + MAX_LISTENERS];
         /* ▶▶ WHICH CONNECTION EACH WAIT ENTRY BELONGS TO (-1 = the listener),
          * carried EXPLICITLY rather than re-derived by walking the connections
          * in the same order a second time.
@@ -2353,7 +2413,7 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
          * a wrongly-reported idle one is polled again 50 ms later; that is
          * exactly why no black-box test in this gate can see it, and why the
          * fix is to remove the coupling rather than to test for it. */
-        int     wconn[MAX_CONNS + 1];
+        int     wconn[MAX_CONNS + MAX_LISTENERS];
         int     n = 0;
         int     generating = 0;
 
@@ -2375,8 +2435,11 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
         for (int i = 0; i < MAX_CONNS; i++) {
             if (sv.conns[i].state == CONN_FREE) free_slots++;
         }
-        if (free_slots > 0) {
-            w[n].s          = lis;
+        /* The listeners come first, so w[0..lis_in_set) are they exactly
+         * when there is a slot to accept into. */
+        int lis_in_set = free_slots > 0 ? n_lis : 0;
+        for (int li = 0; li < lis_in_set; li++) {
+            w[n].s          = lis[li];
             w[n].want_read  = 1;
             w[n].want_write = 0;
             wconn[n]        = -1;
@@ -2432,13 +2495,12 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
             break;
         }
 
-        if (free_slots > 0 && w[0].can_read) {
-            /* w[0] is the listener exactly when one was added, which is the
-             * same condition that put it there. Drain all pending accepts up
-             * to free_slots so a burst does not wait one forward step per
-             * client (CRIT-7). */
+        for (int li = 0; li < lis_in_set; li++) {
+            if (!w[li].can_read) continue;
+            /* Drain all pending accepts up to free_slots so a burst does not
+             * wait one forward step per client (CRIT-7). */
             while (free_slots > 0) {
-                NetSock cs = net_accept(lis);
+                NetSock cs = net_accept(lis[li]);
                 if (cs == NET_INVALID_SOCK) break;
                 if (net_set_nonblocking(cs) != 0) {
                     net_close(cs);
@@ -2500,7 +2562,7 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
         if (sv.conns[i].state != CONN_FREE) conn_close(&sv, &sv.conns[i]);
     }
     buf_free(&sv.scratch);
-    net_close(lis);
+    for (int li = 0; li < n_lis; li++) net_close(lis[li]);
     stoke_close(sv.e);
     if (sv.verbose) {
         fprintf(stderr, "stoke serve: %d requests completed, exiting\n",

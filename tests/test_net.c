@@ -225,6 +225,36 @@ TEST(connect_to_a_port_nobody_is_listening_on_fails_cleanly) {
     net_close(c);                        /* must be safe on the invalid handle */
 }
 
+/* The server binds 127.0.0.1 and then [::1] on the same port (audit E-028
+ * item 6), and the only failure of the second bind it may shrug off is "this
+ * machine has no ::1": a taken port must read as taken. */
+TEST(a_taken_port_reads_as_in_use_and_a_bad_address_does_not) {
+    NetSock a = net_listen("127.0.0.1", 0, 8);
+    ASSERT_TRUE(a != NET_INVALID_SOCK);
+    u16 port = net_port_of(a);
+    NetSock b = net_listen("127.0.0.1", port, 8);
+    ASSERT_EQ_I64(b, NET_INVALID_SOCK);
+    ASSERT_EQ_I64(net_error_in_use(), 1);
+    net_close(b);
+    net_close(a);
+
+    ASSERT_EQ_I64(net_listen("127.0.0.256", 0, 8), NET_INVALID_SOCK);
+    ASSERT_EQ_I64(net_error_in_use(), 0);
+}
+
+TEST(an_ipv6_listener_reports_its_port) {
+    NetSock s = net_listen("::1", 0, 8);
+    if (s == NET_INVALID_SOCK && !net_error_in_use()) {
+        fprintf(stderr, "  SKIP: no IPv6 loopback here (%s)\n", net_error());
+        return;
+    }
+    ASSERT_TRUE(s != NET_INVALID_SOCK);
+    /* getsockname into a sockaddr_in is too small for an IPv6 address and
+     * fails, so a shim that never learned the family reports port 0. */
+    ASSERT_TRUE(net_port_of(s) > 1024);
+    net_close(s);
+}
+
 TEST(close_of_an_invalid_socket_is_safe) {
     net_close(NET_INVALID_SOCK);
     net_close(NET_INVALID_SOCK);
