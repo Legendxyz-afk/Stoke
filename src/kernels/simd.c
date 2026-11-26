@@ -440,11 +440,14 @@ u32 argmax_avx2(const f32* logits, u64 n) {
  *
  * HOW THESE STAY BIT-EXACT, and it is a different argument from Q8_0's.
  *
- * The scalar K-quant kernels already keep EIGHT independent accumulators --
- * aux32[0..7] in i32 and sums[0..7] in f32 -- where lane l collects every
- * element whose index is congruent to l mod 8. That structure is already the
- * shape of a 256-bit register, so the twin holds aux32 in one __m256i and
- * sums in one __m256 and the lane assignment is IDENTICAL by construction.
+ * ⚠ THE PARAGRAPH THAT STOOD HERE DESCRIBED THE OLD CONTRACT -- eight lane
+ * accumulators assigned by element index mod 8, summed in lane order -- and
+ * was wrong from `1f78ebe` onward; simd.h's twin of this note was corrected
+ * on 2026-08-14 and this one was not (audit E-035 item 10). The contract is
+ * v2 (ruling 2026-08-12 §3): the super-block's exact INTEGER total, then two
+ * pinned f32 operations. Read simd.h above vec_dot_q4_k_q8_k_avx2 for it.
+ * What follows still holds under v2: the integer side may be partitioned any
+ * way at all, and the f32 side may not move.
  *
  * In the INTEGER domain reordering is free: i32 addition is exact and
  * associative, so folding the four per-8 groups of a sub-block before
@@ -462,10 +465,10 @@ u32 argmax_avx2(const f32* logits, u64 n) {
  * fuse those two into an FMA and silently break gate [1] on whichever
  * toolchain happens to default that way.
  *
- * The final horizontal reduction is likewise sequential in lane order --
- * sumf += sums[0], then [1], ... [7] -- because that is the scalar's order,
- * and a tree reduction would be a different (equally valid, non-identical)
- * f32 sum. Same trap K3 documented for ggml's cross-block accumulator.
+ * Under v2 the cross-super-block f32 accumulation follows the scalar's
+ * pinned order for the same reason K3 documented for ggml's cross-block
+ * accumulator: a tree reduction would be a different (equally valid,
+ * non-identical) f32 sum.
  */
 
 /* Multiply-accumulate 8 elements: acc += cvt(w8) * cvt(a8), i32 lanes.

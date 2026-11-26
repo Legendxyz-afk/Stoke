@@ -562,6 +562,17 @@ static int model_test_child_main(int argc, char** argv) {
     } else if (strcmp(s, "q8_0_nan_scale") == 0) {
         write_fixture(MODEL_FIXTURE_PATH, MUT_Q8_0_NAN_SCALE);
         (void)model_open(MODEL_FIXTURE_PATH);
+    } else if (strcmp(s, "att_par_signed") == 0 || strcmp(s, "att_par_blank") == 0) {
+        /* Audit E-035 item 11: strtoul takes a sign and leading blanks, and
+         * with a 32-bit long "-4294967295" wraps to 1 -- a valid value. */
+        const char* v = strcmp(s, "att_par_signed") == 0 ? "-4294967295" : " 1";
+#ifdef _WIN32
+        _putenv_s("STOKE_ATT_PAR", v);
+#else
+        setenv("STOKE_ATT_PAR", v, 1);
+#endif
+        write_fixture(MODEL_FIXTURE_PATH, MUT_NONE);
+        (void)model_open(MODEL_FIXTURE_PATH);
     } else if (strcmp(s, "q4_k_inf_dmin") == 0) {
         write_fixture(MODEL_FIXTURE_PATH, MUT_Q4_K_INF_DMIN);
         (void)model_open(MODEL_FIXTURE_PATH);
@@ -820,6 +831,13 @@ TEST(model_open_bad_attn_q_dims_fatals_naming_tensor) {
  * with exit(1). */
 TEST(model_open_q8_0_row_not_a_whole_number_of_blocks_fatals_naming_tensor) {
     assert_scenario_fatals("q8_0_ragged_row", "blk.0.ffn_down.weight");
+    remove(MODEL_FIXTURE_PATH);
+}
+
+/* Audit E-035 item 11: a numeric knob is digits and nothing else. */
+TEST(env_knob_with_a_sign_or_a_leading_blank_is_refused) {
+    assert_scenario_fatals("att_par_signed", "STOKE_ATT_PAR");
+    assert_scenario_fatals("att_par_blank", "STOKE_ATT_PAR");
     remove(MODEL_FIXTURE_PATH);
 }
 

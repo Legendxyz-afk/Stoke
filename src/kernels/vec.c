@@ -565,23 +565,24 @@ static void rows_q6_k_avx2(void* vctx, u64 begin, u64 end) {
  * contract, it is what ROADMAP section M4's batch-composition independence
  * requires, and tests/test_matvec_batch.c checks it rather than assuming it.
  *
- * ▶ THE F32 PATH IS FUSED; THE QUANT PATHS STILL DELEGATE, ONE CALL PER
- * SEQUENCE. That is deliberate and is not a stub: each quant path has a SIMD
- * twin under gate [1]'s bit-exactness requirement, and a batched twin that
- * changes accumulation grouping fails it -- the 2026-08-03 trap where an
- * 8-lane f32 accumulator differed from per-block grouping on 4 of 4 real
- * rows. Fusing them is worth doing one path at a time, against the test that
- * already exists. Delegation is exactly correct meanwhile; it is only slower
- * than it could be. */
+ * ▶ WHICH PATHS ARE FUSED. F32 always; Q4_K and Q6_K under AVX2 at n_seq > 1
+ * (rung B, rows_q4_k_batch_avx2 / rows_q6_k_batch_avx2). Q8_0, the scalar
+ * K-quant paths and n_seq == 1 still DELEGATE, one row kernel per sequence.
+ * That is deliberate and is not a stub: each quant path has a SIMD twin under
+ * gate [1]'s bit-exactness requirement, and a batched twin that changes
+ * accumulation grouping fails it -- the 2026-08-03 trap where an 8-lane f32
+ * accumulator differed from per-block grouping on 4 of 4 real rows. (Was
+ * "the quant paths still delegate" until audit E-035 item 8; rung B had
+ * fused the K-quants long before.) */
 void matvec_batch(const GgufTensor* w, const f32* const* x, u64 n_in,
                   f32* const* y, u64 n_out, void* const* aq_scratch,
                   u32 n_seq) {
     if (n_seq == 0) return;
 
-    if (w->type == GGUF_GGML_TYPE_F32) {
-        /* The fused path never enters matvec, so it must repeat matvec's
-         * shape checks itself -- a wrong n_in here would silently address
-         * memory with the wrong row stride rather than fatal. */
+    /* No path below enters matvec, so every one needs matvec's shape checks:
+     * a wrong n_in would silently address memory with the wrong row stride.
+     * They used to guard the F32 path only (audit E-035 item 9). */
+    {
         if (w->n_dims != 2) {
             fatal("kernels: matvec_batch -- tensor '%s' has n_dims=%u, want 2",
                   w->name, w->n_dims);
@@ -598,6 +599,9 @@ void matvec_batch(const GgufTensor* w, const f32* const* x, u64 n_in,
                   w->name, (unsigned long long)w->dims[1],
                   (unsigned long long)n_out);
         }
+    }
+
+    if (w->type == GGUF_GGML_TYPE_F32) {
         BatchRowJob j = {(const u8*)w->data, n_in * (u64)sizeof(f32), x, n_in,
                          y, n_seq, NULL, NULL};
         pool_for_rows(n_out, rows_f32_batch, &j);

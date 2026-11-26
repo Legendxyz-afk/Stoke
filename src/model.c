@@ -116,15 +116,6 @@ typedef struct {
  * cannot overrun -- but the expression stays single-sourced anyway. */
 #define ATT_KV_FLOATS(head_dim) ((size_t)(head_dim) * 2u)
 
-/* M5 E3: positions per prefill chunk on the run/batch path (prefill_range).
- * 128 = 8 KV blocks, so every chunk boundary is block-aligned and S-ALIGN holds
- * by construction. It matched the scheduler's chunk until 2026-09-15; the
- * scheduler's SCHED_CHUNK_TOKENS is 256 since (graded on the serving wall, see
- * sched.h) and never passes through here -- it hands the host n_decode + chunk
- * rows per step -- so this width governs the solo path only and was not
- * re-measured when the other moved. 1 turns E3 off. Declared up here with the
- * other run-time knobs because att_env_init validates it; the mechanism and
- * its correctness argument live at prefill_range. */
 /* ---- the per-op prefill profile (M7, -DSTOKE_PROFILE_OPS) ---------------
  *
  * ▶▶▶ WHY THIS EXISTS. The 0.51x gap to the M5 bar is a PREFILL gap, and 95% of
@@ -220,6 +211,15 @@ void model_profile_dump(void) {
 #define PROF_WALL_ADD() ((void)0)
 #endif
 
+/* M5 E3: positions per prefill chunk on the run/batch path (prefill_range).
+ * 128 = 8 KV blocks, so every chunk boundary is block-aligned and S-ALIGN holds
+ * by construction. It matched the scheduler's chunk until 2026-09-15; the
+ * scheduler's SCHED_CHUNK_TOKENS is 256 since (graded on the serving wall, see
+ * sched.h) and never passes through here -- it hands the host n_decode + chunk
+ * rows per step -- so this width governs the solo path only and was not
+ * re-measured when the other moved. 1 turns E3 off. Declared up here with the
+ * other run-time knobs because att_env_init validates it; the mechanism and
+ * its correctness argument live at prefill_range. */
 #define PREFILL_CHUNK 128u
 static u32 g_prefill_chunk = PREFILL_CHUNK;
 
@@ -321,8 +321,11 @@ void model_set_prefill_chunk(u32 chunk) {
 static u32 env_u32(const char* name, u32 dflt, u32 lo, u32 hi) {
     const char* s = getenv(name);
     if (!s || !s[0]) return dflt;
+    /* DIGITS FIRST, or strtoul's own leniency decides: it skips leading
+     * blanks and takes a sign, so with a 32-bit long (Windows)
+     * "-4294967295" wrapped to 1 and was accepted (audit E-035 item 11). */
     char*         end = NULL;
-    unsigned long v = strtoul(s, &end, 10);
+    unsigned long v   = (s[0] >= '0' && s[0] <= '9') ? strtoul(s, &end, 10) : 0;
     if (!end || *end != '\0' || v < (unsigned long)lo || v > (unsigned long)hi) {
         fatal("model: %s=\"%s\" is not an integer in [%u,%u] -- REFUSED rather "
               "than defaulted, because a knob that silently takes the default "
@@ -547,15 +550,6 @@ static f32 req_f32(GgufFile* f, const char* key) {
     return gguf_meta_f32(f, key); /* fatals on missing key / non-FLOAT32 type */
 }
 
-static const GgufTensor* find_tensor_or_null(GgufFile* f, const char* name) {
-    u64 n = gguf_tensor_count(f);
-    for (u64 i = 0; i < n; i++) {
-        const GgufTensor* t = gguf_tensor(f, i);
-        if (strcmp(t->name, name) == 0) return t;
-    }
-    return NULL;
-}
-
 static const GgufTensor* layer_tensor(GgufFile* f, u32 L, const char* suffix) {
     char name[96];
     int  n = snprintf(name, sizeof name, "blk.%u.%s.weight", L, suffix);
@@ -708,6 +702,8 @@ static void scratch_free(SeqScratch* sc);
  * refused, with every one that was allocated freed again and `sc` zeroed, so a
  * caller that gives up holds nothing (E-031 item 1). */
 static bool scratch_alloc_try(Model* m, SeqScratch* sc) {
+    u64 aq_bytes = m->scratch.s_aq_bytes; /* read before sc is cleared: sc may
+                                           * BE m->scratch (model_open) */
     memset(sc, 0, sizeof *sc);
     sc->s_a        = (f32*)malloc((size_t)m->n_embd * sizeof(f32));
     sc->s_q        = (f32*)malloc((size_t)m->n_head * m->head_dim * sizeof(f32));
@@ -722,7 +718,7 @@ static bool scratch_alloc_try(Model* m, SeqScratch* sc) {
     sc->s_h        = (f32*)malloc((size_t)m->n_embd * sizeof(f32));
     sc->s_xout     = NULL;
     sc->s_logits   = NULL;
-    sc->s_aq_bytes = m->scratch.s_aq_bytes;
+    sc->s_aq_bytes = aq_bytes;
     sc->s_aq       = (u8*)malloc((size_t)sc->s_aq_bytes);
     if (!sc->s_a || !sc->s_q || !sc->s_k || !sc->s_v || !sc->s_attn_out ||
         !sc->s_proj || !sc->s_f || !sc->s_gate || !sc->s_up || !sc->s_x ||
@@ -966,7 +962,7 @@ model_open_impl(GgufFile* f, const char* path, Model* volatile* m_out) {
 
     /* TRAP #2 (M2 note section 3): output.weight is OPTIONAL -- use it if
      * present, else the LM head ties to token_embd.weight. */
-    const GgufTensor* output = find_tensor_or_null(f, "output.weight");
+    const GgufTensor* output = gguf_tensor_by_name_opt(f, "output.weight");
     if (output != NULL) {
         check_weight_tensor(output, n_embd, n_vocab);
     }
@@ -1065,11 +1061,6 @@ model_open_impl(GgufFile* f, const char* path, Model* volatile* m_out) {
         check_weight_tensor(ly->ffn_down, n_ff, n_embd);
     }
 
-    m->scratch.s_a = (f32*)xmalloc((size_t)n_embd * sizeof(f32));
-    m->scratch.s_q = (f32*)xmalloc((size_t)n_head * head_dim * sizeof(f32));
-    m->scratch.s_k = (f32*)xmalloc((size_t)n_head_kv * head_dim * sizeof(f32));
-    m->scratch.s_v = (f32*)xmalloc((size_t)n_head_kv * head_dim * sizeof(f32));
-    m->scratch.s_attn_out = (f32*)xmalloc((size_t)n_head * head_dim * sizeof(f32));
     /* Largest contraction length over every matvec in the forward pass:
      * n_embd (Q/K/V, ffn_gate/up, logits), n_head*head_dim (attn_output),
      * and n_ff (ffn_down). Taking the max rather than assuming which one
@@ -1095,14 +1086,11 @@ model_open_impl(GgufFile* f, const char* path, Model* volatile* m_out) {
         u64 q8_k_bytes = ((max_n_in + KERNELS_Q8_K_BLOCK_ELEMS - 1u)
                           / KERNELS_Q8_K_BLOCK_ELEMS) * KERNELS_Q8_K_BLOCK_BYTES;
         m->scratch.s_aq_bytes = q8_0_bytes > q8_k_bytes ? q8_0_bytes : q8_k_bytes;
-        m->scratch.s_aq = (u8*)xmalloc((size_t)m->scratch.s_aq_bytes);
     }
-    m->scratch.s_proj = (f32*)xmalloc((size_t)n_embd * sizeof(f32));
-    m->scratch.s_f = (f32*)xmalloc((size_t)n_embd * sizeof(f32));
-    m->scratch.s_gate = (f32*)xmalloc((size_t)n_ff * sizeof(f32));
-    m->scratch.s_up = (f32*)xmalloc((size_t)n_ff * sizeof(f32));
-    m->scratch.s_x = (f32*)xmalloc((size_t)n_embd * sizeof(f32));
-    m->scratch.s_h = (f32*)xmalloc((size_t)n_embd * sizeof(f32));
+    /* The single-sequence set from the SAME list as every batch row's (audit
+     * E-035 item 2: this used to be a second copy of the sizes), plus the two
+     * buffers only the single-sequence path has. */
+    scratch_alloc(m, &m->scratch);
     m->scratch.s_xout = (f32*)xmalloc((size_t)n_embd * sizeof(f32));
     m->scratch.s_logits = (f32*)xmalloc((size_t)n_vocab * sizeof(f32));
     /* Both of main.c's paths call pool_start before this, so this is the call
@@ -1456,8 +1444,11 @@ static void att_kvheads_run(void* vctx, u64 kh_begin, u64 kh_end) {
                                              * nothing outlives its iteration */
     f32* qt = kvbuf + ATT_KV_FLOATS(hd);    /* [head_dim][G], see below */
 
-    for (u64 kk = kh_begin; kk < kh_end; kk++) {
-        const u32  kvh = (u32)kk;
+    /* `kh`, not `kk`: the inner loops below each declare their own `kk`, and
+     * an outer one of the same name was correct only because kvh is copied
+     * first (audit E-035 item 6). */
+    for (u64 kh = kh_begin; kh < kh_end; kh++) {
+        const u32  kvh = (u32)kh;
         const f32* qbase = sc->s_q + (u64)kvh * G * hd;
         f32*       obase = sc->s_attn_out + (u64)kvh * G * hd;
 
@@ -2251,10 +2242,9 @@ static void prefill_range(Model* m, Kv* kv, const u32* ids, u32 from, u32 to,
 }
 
 /* ===========================================================================
- * model_compute_logits -- output_norm -> tied matvec vs token_embd
+ * model_forward_position -- the batch body at N=1
  * ===========================================================================
  */
-
 
 void model_forward_position(Model* m, Kv* kv, u32 token_id, u32 pos,
                             const char* dump_dir, f32* x_out) {
@@ -2362,6 +2352,11 @@ void model_forward_batch(Model* m, Kv* const* kv, const u32* token_ids,
     forward_batch_body(m, m->scratch_p, kv, token_ids, positions, n_seq, NULL,
                        x_out);
 }
+
+/* ===========================================================================
+ * model_compute_logits -- output_norm -> tied matvec vs token_embd
+ * ===========================================================================
+ */
 
 void model_compute_logits(Model* m, const f32* x, f32* logits_out) {
     rmsnorm(x, (const f32*)m->output_norm->data, m->n_embd, m->eps, m->scratch.s_h);

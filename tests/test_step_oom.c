@@ -22,6 +22,11 @@
  *
  * Needs the real model; SKIPS (passing) without it, as the golden gates do.
  */
+/* setenv is POSIX, not ISO: glibc declares it under -std=c11 only with this
+ * (test_model.c met the same with putenv, which glibc hides even then). */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "stoke.h"
 
 #include <stdio.h>
@@ -80,8 +85,11 @@ static int have_model(void) {
 static int run(const size_t* fail_at, int n_sched, uint32_t* out) {
     /* A 64-token prefill chunk (the shipping one is 256) keeps the prompt,
      * and with it this test, short; the scheduler reads it at open. */
-    static char chunk_env[] = "STOKE_SCHED_CHUNK=64";
-    putenv(chunk_env);
+#ifdef _WIN32
+    _putenv_s("STOKE_SCHED_CHUNK", "64");
+#else
+    setenv("STOKE_SCHED_CHUNK", "64", 1);
+#endif
     stoke_open_opts o;
     memset(&o, 0, sizeof o);
     o.size     = sizeof o;

@@ -22,7 +22,8 @@
  *   - Per-position, per-layer op order is EXACTLY ref_forward.py's
  *     Qwen3Ref.forward_position (the trust-order authority per the M2
  *     note section 9): rmsnorm(attn_norm) -> Q/K/V matvec -> per-head
- *     rmsnorm(q_norm/k_norm) THEN rope_neox -> kv append via kv_view ->
+ *     rmsnorm(q_norm/k_norm, qwen3 only) THEN rope (NEOX pairing for qwen3,
+ *     NORM for llama) -> kv append via kv_write ->
  *     causal GQA attention (q-head h reads kv-head h/group; scores /
  *     sqrt(head_dim); softmax; weighted V sum) -> attn_output matvec ->
  *     residual add -> rmsnorm(ffn_norm) -> SwiGLU -> ffn_down -> residual

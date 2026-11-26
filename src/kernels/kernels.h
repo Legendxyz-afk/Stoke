@@ -223,10 +223,12 @@ f32 vec_dot_f32(const f32* a, const f32* b, u64 n);
  * rather than trusting a possibly-wrong shape to drive row-stride
  * arithmetic over a read-only mmap.
  *
- * w->type is the ONLY dispatch point on quant type at M2 (§5): F32 rows
- * go through vec_dot_f32, Q8_0 rows through vec_dot_q8_0_f32; any other
- * type is a fatal naming the tensor (both ids from gguf.h's probed
- * GGUF_GGML_TYPE_* enum).
+ * w->type is the ONLY dispatch point on quant type (§5): F32 rows go
+ * through vec_dot_f32; Q8_0 and the K-quants quantize the activation once
+ * (into `aq_scratch`) and run the integer cores, Q8_0 x Q8_0 and
+ * K-quant x Q8_K (vec_dot_q8_0_f32 has no caller left in the engine, only in
+ * bench.c; audit E-035 item 7); any other type is a fatal naming the tensor
+ * (every id from gguf.h's probed GGUF_GGML_TYPE_* enum).
  *
  * `aq_scratch` (M3) is a caller-owned buffer of
  * (n_in/KERNELS_Q8_0_BLOCK_ELEMS)*KERNELS_Q8_0_BLOCK_BYTES bytes, used to
