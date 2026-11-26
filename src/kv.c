@@ -239,9 +239,17 @@ void kv_close(Kv* kv) {
  * come through here -- M2's rule was that one place owns this arithmetic, and
  * splitting it per representation is exactly how two modes stop meaning the
  * same thing. Returns the byte offset of the (layer, kv_head, pos) vector
- * within either the K or the V array; they have identical shape. */
+ * within either the K or the V array; they have identical shape.
+ *
+ * ▶ `backs` IS WHAT SEPARATES A WRITER FROM A READER (audit 2026-11-12, E-013
+ * item 3). A writer (kv_write, kv_view) BACKS the position, growing the
+ * sequence to cover it. A reader must find it already there: the readers used
+ * to back it too, so a read past the end silently lengthened the sequence --
+ * and attention reads from pool workers, where that is the block pool mutated
+ * by several threads at once. A read of a position never written is an engine
+ * bug, so it is fatal(). */
 static u64 kv_vec_offset(Kv* kv, u32 layer, u32 kv_head, u32 pos,
-                         const char* who) {
+                         const char* who, bool backs) {
     if (layer >= kv->n_layer) {
         fatal("kv: %s -- layer %u out of range [0,%u)", who, layer,
               kv->n_layer);
@@ -255,7 +263,13 @@ static u64 kv_vec_offset(Kv* kv, u32 layer, u32 kv_head, u32 pos,
     }
 
     KvStore* st = kv->store;
-    if (!bp_seq_ensure(st->pool, kv->seq, pos + 1u)) {
+    if (!backs) {
+        if (pos >= bp_seq_len(kv->seq)) {
+            fatal("kv: %s -- position %u was never written (the sequence "
+                  "holds %u); a read does not grow it",
+                  who, pos, bp_seq_len(kv->seq));
+        }
+    } else if (!bp_seq_ensure(st->pool, kv->seq, pos + 1u)) {
         fatal("kv: %s -- could not back position %u (max_ctx=%u)", who, pos,
               kv->max_ctx);
     }
@@ -287,7 +301,7 @@ u32 kv_pos_stride_f32(const Kv* kv) {
 void kv_write(Kv* kv, u32 layer, u32 kv_head, u32 pos, const f32* k,
               const f32* v) {
     KvStore* st  = kv->store;
-    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_write");
+    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_write", true);
     if (st->dtype == KV_F32) {
         /* Byte-for-byte the memcpy model.c used to do through kv_view. */
         memcpy(st->k + byt, k, (size_t)st->head_dim * sizeof(f32));
@@ -300,7 +314,7 @@ void kv_write(Kv* kv, u32 layer, u32 kv_head, u32 pos, const f32* k,
 
 KvSlot kv_read(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch) {
     KvStore* st  = kv->store;
-    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_read");
+    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_read", false);
     KvSlot   s;
     if (st->dtype == KV_F32) {
         /* Zero copy: f32 costs exactly what it cost before this pair
@@ -322,7 +336,7 @@ KvSlot kv_read(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch) {
 
 const f32* kv_read_k(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch) {
     KvStore* st  = kv->store;
-    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_read_k");
+    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_read_k", false);
     if (st->dtype == KV_F32) return (const f32*)(const void*)(st->k + byt);
     if (scratch == NULL) {
         fatal("kv: kv_read_k -- a Q8 store needs a scratch buffer of "
@@ -334,7 +348,7 @@ const f32* kv_read_k(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch) {
 
 const f32* kv_read_v(Kv* kv, u32 layer, u32 kv_head, u32 pos, f32* scratch) {
     KvStore* st  = kv->store;
-    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_read_v");
+    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_read_v", false);
     if (st->dtype == KV_F32) return (const f32*)(const void*)(st->v + byt);
     if (scratch == NULL) {
         fatal("kv: kv_read_v -- a Q8 store needs a scratch buffer of "
@@ -354,7 +368,7 @@ KvSlot kv_view(Kv* kv, u32 layer, u32 kv_head, u32 pos) {
     /* Same arithmetic as kv_read's f32 path, from the same function -- the
      * "full-reservation admission makes this unreachable" fatal for an
      * unbackable position lives there too. */
-    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_view");
+    u64      byt = kv_vec_offset(kv, layer, kv_head, pos, "kv_view", true);
     KvStore* st  = kv->store;
     KvSlot   s;
     s.k = (f32*)(void*)(st->k + byt);

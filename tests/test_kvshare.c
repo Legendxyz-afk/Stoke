@@ -398,8 +398,53 @@ static void test_partial_admission(void) {
     kv_store_close(st);
 }
 
+/* Audit 2026-11-12, E-013 item 3: a READ of a position that was never written
+ * must not grow the sequence. The readers shared kv_write's address
+ * translation, which BACKS the position it is given -- so reading past the
+ * end silently lengthened the sequence, and from attention's pool workers
+ * that is the block pool mutated by several threads at once. A read past the
+ * end is an engine bug, so it is fatal(); a trap catches it here. */
+static int read_traps(Kv* kv, int which, u32 pos) {
+    StokeTrap trap;
+    stoke_trap_push(&trap);
+    if (STOKE_TRAP_ARMED(trap)) {
+        if (which == 0) (void)kv_read(kv, 0, 0, pos, NULL);
+        if (which == 1) (void)kv_read_k(kv, 0, 0, pos, NULL);
+        if (which == 2) (void)kv_read_v(kv, 0, 0, pos, NULL);
+        stoke_trap_pop(&trap);
+        return 0;
+    }
+    return 1;
+}
+
+static void test_a_read_does_not_grow_the_sequence(void) {
+    KvStore* st = kv_store_open(1, 4, 1, 32, KV_F32);
+    Kv*      a  = kv_open_in(st, 32);
+    f32      k[32], v[32];
+    for (u32 d = 0; d < 32; d++) { k[d] = (f32)d; v[d] = -(f32)d; }
+    kv_write(a, 0, 0, 2, k, v); /* positions 0..2 are now the sequence */
+    u32 len = kv_len(a);
+    ok("kv_write of position 2 makes a 3-position sequence", len == 3);
+
+    static const char* names[3] = {"kv_read", "kv_read_k", "kv_read_v"};
+    for (int w = 0; w < 3; w++) {
+        char what[96];
+        snprintf(what, sizeof what, "%s of a never-written position is refused",
+                 names[w]);
+        ok(what, read_traps(a, w, 20u) == 1);
+        snprintf(what, sizeof what, "%s of a never-written position grows nothing",
+                 names[w]);
+        ok(what, kv_len(a) == len);
+    }
+    ok("a read of a written position still works",
+       read_traps(a, 1, 2u) == 0 && kv_read_k(a, 0, 0, 2, NULL)[5] == 5.0f);
+    kv_close(a);
+    kv_store_close(st);
+}
+
 int main(void) {
     test_partial_admission();
+    test_a_read_does_not_grow_the_sequence();
 
     const u32 NL = 3, NH = 2, HD = 4;
 
