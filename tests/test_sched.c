@@ -102,7 +102,7 @@ static u32 sim_slot(Sim* h, u64 req_id) {
 
 static double sim_now(void* ctx) { return ((Sim*)ctx)->clock_ms; }
 
-static void sim_step(void* ctx, const SchedStep* in, u32* out) {
+static bool sim_step(void* ctx, const SchedStep* in, u32* out) {
     Sim* h = (Sim*)ctx;
 
     /* ▶ THE FAKE MODEL RECORDS WHICH TOKEN SITS AT EACH POSITION, exactly as
@@ -150,6 +150,7 @@ static void sim_step(void* ctx, const SchedStep* in, u32* out) {
         h->clock_ms += 50.0;
     }
     h->steps++;
+    return true;
 }
 
 /* ---- the assertion schedule --------------------------------------------

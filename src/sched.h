@@ -65,7 +65,13 @@ typedef struct {
      * (request id, position) -- instant, deterministic, and dependent on
      * IDENTITY so preempt-replay losslessness cannot hold for the wrong
      * reason. */
-    void (*step)(void* ctx, const SchedStep* in, u32* out_ids);
+    /*
+     * Returns true when the batch RAN. False means it ran NOTHING -- the host
+     * could not grow a buffer the batch needs, and checked before computing
+     * anything (audit 2026-11-12, E-031 item 1) -- and the scheduler then
+     * advances nothing either: every row stays backed and is planned again by
+     * the next step. A host that cannot fail returns true. */
+    bool (*step)(void* ctx, const SchedStep* in, u32* out_ids);
     /* Monotonic milliseconds. Real: now_ms(). Sim: the virtual clock, advanced
      * by the step-cost model. Behind the seam rather than compiled out because
      * ONE sim configuration runs the fake model under the REAL clock, to price
@@ -186,8 +192,19 @@ bool sched_cancel(Sched* s, u64 id);
 /* Runs ONE scheduler step: drain submits -> retire finished -> admit -> build
  * the batch -> host->step -> sample -> emit. Returns the number of ROWS the
  * step carried; 0 means nothing was runnable and nothing was admissible, which
- * a driver should treat as "idle", not as "done" (see sched_pending). */
+ * a driver should treat as "idle", not as "done" (see sched_pending).
+ *
+ * A step that cannot get the memory it needs -- its own row arrays, or the
+ * host's buffers (SchedHost.step returning false) -- is fatal() here, as every
+ * allocation outside the ABI is; stoke_step uses sched_step_try instead. */
 u32 sched_step(Sched* s);
+
+/* sched_step, except that a step which could not get its memory sets `*oom`
+ * and returns 0 having run NOTHING: no row computed, no request advanced, no
+ * token emitted. Admission and the backing of this step's rows may already
+ * have happened; both leave states the next step plans from as it would
+ * have anyway. `*oom` is cleared on every other return. */
+u32 sched_step_try(Sched* s, bool* oom);
 
 /* True while any request is WAITING, PREFILLING or RUNNING. A driver loop is
  * `while (sched_pending(s)) sched_step(s);` PLUS a step budget -- the budget is

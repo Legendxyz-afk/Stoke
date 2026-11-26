@@ -50,7 +50,7 @@ static u32 fake_token(u64 req_id, u32 pos) {
 
 static double host_now(void* ctx) { (void)ctx; return now_ms(); }
 
-static void host_step(void* ctx, const SchedStep* in, u32* out) {
+static bool host_step(void* ctx, const SchedStep* in, u32* out) {
     (void)ctx;
     for (u32 i = 0; i < in->n_decode; i++)
         out[i] = fake_token(in->req_ids[i], in->positions[i]);
@@ -58,6 +58,7 @@ static void host_step(void* ctx, const SchedStep* in, u32* out) {
         u32 last = in->n_rows - 1u;
         out[in->n_decode] = fake_token(in->req_ids[last], in->positions[last]);
     }
+    return true;
 }
 
 #define CTX 4096u

@@ -149,14 +149,28 @@ static u32 pow2_at_least(u32 n) {
     return p;
 }
 
-static void rows_ensure(Sched* s, u32 n) {
-    if (n <= s->row_cap) return;
-    s->row_kv = (Kv**)xrealloc(s->row_kv, (size_t)n * sizeof(Kv*));
-    s->row_tok = (u32*)xrealloc(s->row_tok, (size_t)n * sizeof(u32));
-    s->row_pos = (u32*)xrealloc(s->row_pos, (size_t)n * sizeof(u32));
-    s->row_req = (u64*)xrealloc(s->row_req, (size_t)n * sizeof(u64));
-    s->row_out = (u32*)xrealloc(s->row_out, (size_t)n * sizeof(u32));
+/* Grows the five row arrays to `n`. False if any could not grow: every array
+ * that DID is kept (it is only larger), and row_cap -- the size all five are
+ * known to have -- moves only once all five have it (E-031 item 1). */
+static bool rows_ensure(Sched* s, u32 n) {
+    if (n <= s->row_cap) return true;
+    Kv** kv = (Kv**)realloc(s->row_kv, (size_t)n * sizeof(Kv*));
+    if (!kv) return false;
+    s->row_kv = kv;
+    u32* tok = (u32*)realloc(s->row_tok, (size_t)n * sizeof(u32));
+    if (!tok) return false;
+    s->row_tok = tok;
+    u32* pos = (u32*)realloc(s->row_pos, (size_t)n * sizeof(u32));
+    if (!pos) return false;
+    s->row_pos = pos;
+    u64* req = (u64*)realloc(s->row_req, (size_t)n * sizeof(u64));
+    if (!req) return false;
+    s->row_req = req;
+    u32* out = (u32*)realloc(s->row_out, (size_t)n * sizeof(u32));
+    if (!out) return false;
+    s->row_out = out;
     s->row_cap = n;
+    return true;
 }
 
 static void emit(Req* r, u32 id) {
@@ -836,6 +850,17 @@ static bool back_prefill_row(Sched* s, Req* r, u32 pos) {
  * stay valid across it. `pf` is captured before the gap and only this thread
  * writes s->prefilling. */
 u32 sched_step(Sched* s) {
+    bool oom = false;
+    u32  rows = sched_step_try(s, &oom);
+    if (oom) {
+        fatal("sched: out of memory growing a step's buffers (see "
+              "sched_step_try)");
+    }
+    return rows;
+}
+
+u32 sched_step_try(Sched* s, bool* oom) {
+    *oom = false;
     pthread_mutex_lock(&s->mu);
     drain_submits(s);
     retire_cancelled(s);
@@ -848,7 +873,13 @@ u32 sched_step(Sched* s) {
         chunk = pf->target - pf->n_done;
         if (chunk > s->chunk) chunk = s->chunk;
     }
-    rows_ensure(s, n_running + chunk);
+    /* ⚠ BEFORE A SINGLE ROW IS BACKED: a refusal here leaves exactly the state
+     * admission left, which the next step plans from as it would anyway. */
+    if (!rows_ensure(s, n_running + chunk)) {
+        pthread_mutex_unlock(&s->mu);
+        *oom = true;
+        return 0;
+    }
 
     /* ---- decode rows: EVERY runnable decode, every step (S5). A chunk
      * co-runs; it never displaces one. Built first so [0, n_decode) is the
@@ -925,9 +956,20 @@ u32 sched_step(Sched* s) {
     in.prefill_completes = completes;
     pthread_mutex_unlock(&s->mu);
 
-    s->host.step(s->host.ctx, &in, s->row_out);
+    bool ran = s->host.step(s->host.ctx, &in, s->row_out);
 
     pthread_mutex_lock(&s->mu);
+
+    /* ▶ THE HOST RAN NOTHING (it could not grow what the batch needs, and
+     * said so before computing anything). So nothing advances: no n_done, no
+     * token, no retirement. Every row stays backed -- bp_seq_ensure on a
+     * position that is already backed is a no-op -- and the next step builds
+     * the same rows again from the same state. */
+    if (!ran) {
+        pthread_mutex_unlock(&s->mu);
+        *oom = true;
+        return 0;
+    }
 
     /* ---- sample the decodes. Walk the SAME order the rows were built in. */
     u32 k = 0;

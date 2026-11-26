@@ -26,10 +26,22 @@ struct ServeHost {
     void*         sctx;
 };
 
-static void ensure_x(ServeHost* h, u32 n) {
-    if (n <= h->cap) return;
-    h->xbuf = (f32*)xrealloc(h->xbuf, (size_t)n * h->n_embd * sizeof(f32));
-    h->xp = (f32**)xrealloc(h->xp, (size_t)n * sizeof(f32*));
+/* ⚠ BOTH ensure_* RETURN FALSE RATHER THAN fatal() (audit 2026-11-12, E-031
+ * item 1): they run inside stoke_step, where fatal() is exit(1) for the host.
+ * A failure keeps whatever DID grow (it is only larger) and leaves the
+ * capacity field, and with it every pointer table, as it was. */
+static bool ensure_x(ServeHost* h, u32 n) {
+    if (n <= h->cap) return true;
+    f32* xbuf = (f32*)realloc(h->xbuf, (size_t)n * h->n_embd * sizeof(f32));
+    if (!xbuf) return false;
+    h->xbuf = xbuf;
+    f32** xp = (f32**)realloc(h->xp, (size_t)n * sizeof(f32*));
+    if (!xp) {
+        /* xbuf may have MOVED: the old rows' pointers must follow it. */
+        for (u32 i = 0; i < h->cap; i++) h->xp[i] = h->xbuf + (size_t)i * h->n_embd;
+        return false;
+    }
+    h->xp = xp;
     h->cap = n;
     /* EVERY pointer is rebuilt, not just the new ones: the realloc above may
      * have MOVED the buffer, which leaves every previously stored row pointer
@@ -40,19 +52,29 @@ static void ensure_x(ServeHost* h, u32 n) {
     for (u32 i = 0; i < n; i++) {
         h->xp[i] = h->xbuf + (size_t)i * h->n_embd;
     }
+    return true;
 }
 
 /* Logits buffers sized by yield count (n_decode + at most 1), never by
  * n_rows (which includes up to 256 non-yielding prefill rows -- audit E-010). */
-static void ensure_l(ServeHost* h, u32 n_yield) {
-    if (n_yield <= h->l_cap) return;
-    h->lbuf = (f32*)xrealloc(h->lbuf, (size_t)n_yield * h->n_vocab * sizeof(f32));
-    h->yp = (f32**)xrealloc(h->yp, (size_t)n_yield * sizeof(f32*));
-    h->lp = (f32**)xrealloc(h->lp, (size_t)n_yield * sizeof(f32*));
+static bool ensure_l(ServeHost* h, u32 n_yield) {
+    if (n_yield <= h->l_cap) return true;
+    f32* lbuf = (f32*)realloc(h->lbuf, (size_t)n_yield * h->n_vocab * sizeof(f32));
+    if (!lbuf) return false;
+    h->lbuf = lbuf;
+    /* lbuf may have MOVED: until l_cap does, the old logits pointers follow it. */
+    for (u32 i = 0; i < h->l_cap; i++) h->lp[i] = h->lbuf + (size_t)i * h->n_vocab;
+    f32** yp = (f32**)realloc(h->yp, (size_t)n_yield * sizeof(f32*));
+    if (!yp) return false;
+    h->yp = yp;
+    f32** lp = (f32**)realloc(h->lp, (size_t)n_yield * sizeof(f32*));
+    if (!lp) return false;
+    h->lp = lp;
     h->l_cap = n_yield;
     for (u32 i = 0; i < n_yield; i++) {
         h->lp[i] = h->lbuf + (size_t)i * h->n_vocab;
     }
+    return true;
 }
 
 /* ▶▶ WHICH ROWS YIELD AN ID, AND WHY IT IS NOT "ALL OF THEM". A step carries
@@ -72,12 +94,20 @@ static void ensure_l(ServeHost* h, u32 n_yield) {
 static int    g_step_trace = -1;
 static double g_step_t0 = 0.0;
 
-static void serve_step(void* ctx, const SchedStep* in, u32* out) {
+static bool serve_step(void* ctx, const SchedStep* in, u32* out) {
     ServeHost* h = (ServeHost*)ctx;
-    if (in->n_rows == 0) return;
+    if (in->n_rows == 0) return true;
     u32 n_yield = in->n_decode + (in->prefill_completes ? 1u : 0u);
-    ensure_x(h, in->n_rows);
-    if (n_yield > 0) ensure_l(h, n_yield);
+    /* ▶ EVERYTHING THIS BATCH NEEDS IS GROWN HERE, BEFORE ANY OF IT IS
+     * COMPUTED, and a refusal returns false having run nothing (audit
+     * 2026-11-12, E-031 item 1). The model's per-row scratch first -- it is
+     * the bulk, about 180 KB a row on the 4B model -- then the activations
+     * and the logits this file hands it. After these three the forward pass
+     * and the logits projection find every buffer already big enough. */
+    if (!model_reserve_batch(h->m, in->n_rows) || !ensure_x(h, in->n_rows) ||
+        (n_yield > 0 && !ensure_l(h, n_yield))) {
+        return false;
+    }
     if (g_step_trace < 0) {
         const char* e = getenv("STOKE_STEP_TRACE");
         g_step_trace = (e != NULL && e[0] == '1') ? 1 : 0;
@@ -126,6 +156,7 @@ static void serve_step(void* ctx, const SchedStep* in, u32* out) {
                 in->n_decode, in->n_rows - in->n_decode, n_yield,
                 t_fwd1 - t_fwd0, t_end - t_fwd1);
     }
+    return true;
 }
 
 static double serve_now(void* ctx) {

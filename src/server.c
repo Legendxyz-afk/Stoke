@@ -195,6 +195,9 @@ typedef struct {
     Conn          conns[MAX_CONNS];
     uint64_t      next_req_id;
     uint64_t      seed_salt; /* this start's, for unseeded sampling: start_salt */
+    double        step_retry_at_ms; /* after an out-of-memory step: see
+                                     * service_generation                 */
+    double        oom_noted_ms;     /* when that was last logged          */
     int           completed;
     int           verbose;
     uint32_t      max_ctx;
@@ -2122,9 +2125,24 @@ static void service_generation(Server* sv) {
         }
     }
     if (!any) return;
+    if (now_ms() < sv->step_retry_at_ms) return;
 
-    uint32_t rows = 0;
-    if (stoke_step(sv->e, &rows) != STOKE_OK) {
+    uint32_t     rows = 0;
+    stoke_status st   = stoke_step(sv->e, &rows);
+    if (st == STOKE_ERR_OUT_OF_MEMORY) {
+        /* ▶ NOTHING RAN AND NOTHING IS LOST (stoke.h, audit 2026-11-12 E-031
+         * item 1): every request is where it was, so it is RETRIED, not
+         * failed. After a pause: while anything generates the loop waits 0 ms,
+         * so retrying at once would spin a core against an allocator that has
+         * just said no. Logged at most every five seconds. */
+        sv->step_retry_at_ms = now_ms() + 50.0;
+        if (now_ms() - sv->oom_noted_ms >= 5000.0) {
+            fprintf(stderr, "stoke serve: %s\n", stoke_last_error());
+            sv->oom_noted_ms = now_ms();
+        }
+        return;
+    }
+    if (st != STOKE_OK) {
         for (int i = 0; i < MAX_CONNS; i++) {
             Conn* c = &sv->conns[i];
             if (c->state != CONN_GEN && c->state != CONN_STREAM) continue;
@@ -2520,6 +2538,8 @@ int server_run(const char* gguf_path, const stoke_open_opts* engine_opts,
         /* ▶ THE TIMEOUT IS THE WHOLE SCHEDULING POLICY. With a request in
          * flight it is 0: check the sockets, then immediately run a forward
          * pass. Idle, it is 50 ms, so a server with no work costs nothing. */
+        /* A step waiting out an out-of-memory pause is not one to rush. */
+        if (now_ms() < sv.step_retry_at_ms) generating = 0;
         int rc = net_wait(w, n, generating ? 0 : 50);
         if (rc == NET_ERR) {
             fprintf(stderr, "stoke serve: %s\n", net_error());

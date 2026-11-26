@@ -25,12 +25,13 @@ static double test_now(void* ctx) {
     return now_ms();
 }
 
-static void test_step(void* ctx, const SchedStep* in, u32* out) {
+static bool test_step(void* ctx, const SchedStep* in, u32* out) {
     (void)ctx;
     for (u32 i = 0; i < in->n_rows; i++)
         kv_note_token(in->kv[i], in->positions[i], in->token_ids[i]);
     u32 n_yield = in->n_decode + (in->prefill_completes ? 1u : 0u);
     for (u32 i = 0; i < n_yield; i++) out[i] = 42u;
+    return true;
 }
 
 int main(void) {

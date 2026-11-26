@@ -702,22 +702,42 @@ static void check_weight_tensor(const GgufTensor* t, u64 want0, u64 want1) {
  * any projection uses, which needs the layer table, so it stays there and is
  * copied rather than recomputed. One list, one place: a second copy of these
  * sizes is a second thing to keep in step with the kernels. */
-static void scratch_alloc(Model* m, SeqScratch* sc) {
-    sc->s_a        = (f32*)xmalloc((size_t)m->n_embd * sizeof(f32));
-    sc->s_q        = (f32*)xmalloc((size_t)m->n_head * m->head_dim * sizeof(f32));
-    sc->s_k        = (f32*)xmalloc((size_t)m->n_head_kv * m->head_dim * sizeof(f32));
-    sc->s_v        = (f32*)xmalloc((size_t)m->n_head_kv * m->head_dim * sizeof(f32));
-    sc->s_attn_out = (f32*)xmalloc((size_t)m->n_head * m->head_dim * sizeof(f32));
-    sc->s_proj     = (f32*)xmalloc((size_t)m->n_embd * sizeof(f32));
-    sc->s_f        = (f32*)xmalloc((size_t)m->n_embd * sizeof(f32));
-    sc->s_gate     = (f32*)xmalloc((size_t)m->n_ff * sizeof(f32));
-    sc->s_up       = (f32*)xmalloc((size_t)m->n_ff * sizeof(f32));
-    sc->s_x        = (f32*)xmalloc((size_t)m->n_embd * sizeof(f32));
-    sc->s_h        = (f32*)xmalloc((size_t)m->n_embd * sizeof(f32));
+static void scratch_free(SeqScratch* sc);
+
+/* The fallible form, and the only list of the sizes: false if any buffer was
+ * refused, with every one that was allocated freed again and `sc` zeroed, so a
+ * caller that gives up holds nothing (E-031 item 1). */
+static bool scratch_alloc_try(Model* m, SeqScratch* sc) {
+    memset(sc, 0, sizeof *sc);
+    sc->s_a        = (f32*)malloc((size_t)m->n_embd * sizeof(f32));
+    sc->s_q        = (f32*)malloc((size_t)m->n_head * m->head_dim * sizeof(f32));
+    sc->s_k        = (f32*)malloc((size_t)m->n_head_kv * m->head_dim * sizeof(f32));
+    sc->s_v        = (f32*)malloc((size_t)m->n_head_kv * m->head_dim * sizeof(f32));
+    sc->s_attn_out = (f32*)malloc((size_t)m->n_head * m->head_dim * sizeof(f32));
+    sc->s_proj     = (f32*)malloc((size_t)m->n_embd * sizeof(f32));
+    sc->s_f        = (f32*)malloc((size_t)m->n_embd * sizeof(f32));
+    sc->s_gate     = (f32*)malloc((size_t)m->n_ff * sizeof(f32));
+    sc->s_up       = (f32*)malloc((size_t)m->n_ff * sizeof(f32));
+    sc->s_x        = (f32*)malloc((size_t)m->n_embd * sizeof(f32));
+    sc->s_h        = (f32*)malloc((size_t)m->n_embd * sizeof(f32));
     sc->s_xout     = NULL;
     sc->s_logits   = NULL;
     sc->s_aq_bytes = m->scratch.s_aq_bytes;
-    sc->s_aq       = (u8*)xmalloc((size_t)sc->s_aq_bytes);
+    sc->s_aq       = (u8*)malloc((size_t)sc->s_aq_bytes);
+    if (!sc->s_a || !sc->s_q || !sc->s_k || !sc->s_v || !sc->s_attn_out ||
+        !sc->s_proj || !sc->s_f || !sc->s_gate || !sc->s_up || !sc->s_x ||
+        !sc->s_h || !sc->s_aq) {
+        scratch_free(sc);
+        memset(sc, 0, sizeof *sc);
+        return false;
+    }
+    return true;
+}
+
+static void scratch_alloc(Model* m, SeqScratch* sc) {
+    if (!scratch_alloc_try(m, sc)) {
+        fatal("model: out of memory allocating a sequence's scratch");
+    }
 }
 
 static void att_ws_free(Model* m) {
@@ -2272,6 +2292,64 @@ static void scratch_n_ensure(Model* m, u32 n) {
      * ONE place, which is what keeps it honest. */
     for (u32 s = 0; s < n; s++) m->scratch_p[s] = &m->scratch_n[s];
 }
+
+/* Grows one view array of BatchViews `vw_` to `n_` entries of `type_`; on
+ * refusal returns false from the CALLER with the old array intact. A macro
+ * rather than a void*** helper: writing an f32** through a void** lvalue is
+ * an aliasing violation the optimizer is entitled to exploit. */
+#define VIEW_GROW(vw_, field_, type_, n_)                                        \
+    do {                                                                         \
+        type_* g_ = (type_*)realloc((vw_)->field_, (size_t)(n_) * sizeof(type_)); \
+        if (!g_) return false;                                                   \
+        (vw_)->field_ = g_;                                                      \
+    } while (0)
+
+bool model_reserve_batch(Model* m, u32 n) {
+    if (n > m->n_scratch) {
+        /* The set array, then the pointer array over it. Either may MOVE, so
+         * the pointers to the sets that already exist are rebuilt at once:
+         * if a later allocation is refused, the model is left at n_scratch
+         * complete sets with every pointer valid. */
+        SeqScratch* sn = (SeqScratch*)realloc(m->scratch_n,
+                                              (size_t)n * sizeof(SeqScratch));
+        if (!sn) return false;
+        m->scratch_n = sn;
+        SeqScratch** sp = (SeqScratch**)realloc(m->scratch_p,
+                                                (size_t)n * sizeof(SeqScratch*));
+        if (!sp) {
+            for (u32 s = 0; s < m->n_scratch; s++) m->scratch_p[s] = &m->scratch_n[s];
+            return false;
+        }
+        m->scratch_p = sp;
+        for (u32 s = 0; s < m->n_scratch; s++) m->scratch_p[s] = &m->scratch_n[s];
+        while (m->n_scratch < n) {
+            u32 s = m->n_scratch;
+            if (!scratch_alloc_try(m, &m->scratch_n[s])) return false;
+            m->scratch_p[s] = &m->scratch_n[s];
+            m->n_scratch    = s + 1u;
+        }
+    }
+
+    /* vw->n moves only once all eleven have grown: a refusal part-way leaves
+     * every array at least that long. */
+    BatchViews* vw = &m->views;
+    if (n > vw->n) {
+        VIEW_GROW(vw, a, f32*, n);
+        VIEW_GROW(vw, q, f32*, n);
+        VIEW_GROW(vw, k, f32*, n);
+        VIEW_GROW(vw, v, f32*, n);
+        VIEW_GROW(vw, attn_out, f32*, n);
+        VIEW_GROW(vw, proj, f32*, n);
+        VIEW_GROW(vw, f, f32*, n);
+        VIEW_GROW(vw, gate, f32*, n);
+        VIEW_GROW(vw, up, f32*, n);
+        VIEW_GROW(vw, h, f32*, n);
+        VIEW_GROW(vw, aq, void*, n);
+        vw->n = n;
+    }
+    return true;
+}
+#undef VIEW_GROW
 
 void model_forward_batch(Model* m, Kv* const* kv, const u32* token_ids,
                          const u32* positions, u32 n_seq, f32* const* x_out) {

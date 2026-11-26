@@ -261,6 +261,9 @@ $(BUILDDIR)/%$(EXE): tests/%.c $(LIB_OBJ) $(HEADERS) Makefile | $(BUILDDIR)
 # tests/test_gguf_alloc.c counts what the library asks the allocator for, so
 # its link wraps the three calls it counts (audit 2026-11-12, E-028 item 12).
 $(BUILDDIR)/test_gguf_alloc$(EXE): LDFLAGS += -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=malloc
+# tests/test_step_oom.c refuses allocations during a step the same way
+# (audit 2026-11-12, E-031 item 1).
+$(BUILDDIR)/test_step_oom$(EXE): LDFLAGS += -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=malloc
 
 # ---- M6 gate item [5]: stoke.h compiles standalone, as C11 AND as C++ ----
 #

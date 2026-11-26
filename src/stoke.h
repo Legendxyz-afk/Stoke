@@ -143,8 +143,10 @@ enum {
     STOKE_ERR_DUPLICATE_ID  = -5, /* an id already live was submitted again  */
     STOKE_ERR_TOO_LONG      = -6, /* prompt + max_tokens exceeds max_ctx     */
     STOKE_ERR_NO_TEMPLATE   = -7, /* this model's vocab has no chat template  */
-    STOKE_ERR_OUT_OF_MEMORY = -8  /* an allocation failed outside stoke_open;
-                                     nothing was queued (appended 2026-11-12) */
+    STOKE_ERR_OUT_OF_MEMORY = -8  /* an allocation failed outside stoke_open:
+                                     from stoke_submit nothing was queued, from
+                                     stoke_step nothing ran (appended
+                                     2026-11-12) */
 };
 
 /* Why a request stopped. Reported through `stoke_poll`'s `finish` out-param. */
@@ -276,7 +278,14 @@ stoke_status stoke_submit(stoke_engine* e, const stoke_request* req);
 /* Runs one scheduler step: admissions, one prefill chunk, one decode batch.
  * `out_rows` (optional) receives the number of sequence-rows the step actually
  * moved -- 0 means there was nothing to do, which is how you know the queue has
- * drained rather than stalled. ONE THREAD AT A TIME. */
+ * drained rather than stalled. ONE THREAD AT A TIME.
+ *
+ * ▶ STOKE_ERR_OUT_OF_MEMORY: the step could not grow the buffers its batch
+ * needs (they grow on first use, with the widest batch so far: the first long
+ * prompt asks for most of them). It ran NOTHING -- no request advanced, no
+ * token was produced, `out_rows` is 0 -- and the engine stays usable: step
+ * again when memory is back, or cancel requests to give some back. Until
+ * 2026-11-12 (audit E-031) this ended your process. */
 stoke_status stoke_step(stoke_engine* e, uint32_t* out_rows);
 
 /* Drains tokens generated for `id` since your last poll into `out`.

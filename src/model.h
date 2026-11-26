@@ -207,6 +207,16 @@ void model_compute_logits(Model* m, const f32* x, f32* logits_out);
 void model_compute_logits_batch(Model* m, const f32* const* x, u32 n,
                                 f32* const* logits_out);
 
+/* Grows every buffer model_forward_batch and model_compute_logits_batch need
+ * for a batch of up to `n` rows -- the per-row scratch sets and the views over
+ * them -- WITHOUT fatal(): false if an allocation was refused, with the model
+ * still exactly as usable as before (whatever grew is kept, the counts move
+ * only with what is complete). After a true, both calls at width <= n
+ * allocate nothing. The engine's step calls it before computing a batch, so
+ * a step that cannot get its memory runs nothing and says so instead of
+ * ending the process (audit 2026-11-12, E-031 item 1). */
+bool model_reserve_batch(Model* m, u32 n);
+
 /* Greedy-decodes up to n_gen ids following prompt_ids[0..n_prompt) (the
  * SAME per-position loop as ref_forward.py's generate(): prefill one
  * position at a time, dump_dir applies only to the LAST prompt position,

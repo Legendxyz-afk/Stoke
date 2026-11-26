@@ -799,8 +799,22 @@ stoke_status stoke_step(stoke_engine* e, uint32_t* out_rows) {
      * the only difference between this binary and the defect it demonstrates. */
     { double t0 = now_ms(); while (now_ms() - t0 < 20.0) { } }
 #endif
-    u32 rows = sched_step(e->sched);
+    /* ▶ A STEP THAT CANNOT GET ITS MEMORY RUNS NOTHING AND SAYS SO (audit
+     * 2026-11-12, E-031 item 1). Its buffers grow on first use -- the batch
+     * width belongs to how many requests fit the pool, which nothing knows at
+     * open -- and the first long prompt asks for most of them at once. They
+     * were grown with xrealloc, and no trap is armed here, so a refusal ended
+     * the host process. They are now all grown before anything is computed,
+     * and a refusal leaves every request where it was. */
+    bool oom  = false;
+    u32  rows = sched_step_try(e->sched, &oom);
     if (out_rows) *out_rows = rows;
+    if (oom) {
+        return fail(STOKE_ERR_OUT_OF_MEMORY,
+                    "stoke_step: out of memory growing this step's buffers -- "
+                    "nothing ran and every request is where it was; step "
+                    "again, or cancel requests to give memory back");
+    }
     return STOKE_OK;
 }
 
